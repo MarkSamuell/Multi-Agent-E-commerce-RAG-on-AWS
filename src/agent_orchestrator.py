@@ -39,6 +39,7 @@ import zipfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
+from decimal import Decimal
 
 # Ensure the parent directory is on sys.path so config.py and
 # bedrock_kb_retrieval.py are importable regardless of where this
@@ -263,6 +264,28 @@ def _update_workflow_state(session_id: str, updates: dict,
 #  TASK 2 - MULTI-AGENT ORCHESTRATION
 # ═══════════════════════════════════════════════════════
 
+def _plain(item: Optional[dict]) -> Optional[dict]:
+    """
+    Convert a DynamoDB item into JSON-serialisable Python.
+
+    boto3 returns every number as decimal.Decimal, which json.dumps rejects.
+    Strands serialises dict tool results with json.dumps, so without this the
+    model would receive str(dict) instead of clean JSON.
+    """
+    if item is None:
+        return None
+    out = {}
+    for k, v in item.items():
+        if isinstance(v, Decimal):
+            out[k] = int(v) if v % 1 == 0 else float(v)
+        elif isinstance(v, dict):
+            out[k] = _plain(v)
+        elif isinstance(v, list):
+            out[k] = [_plain(x) if isinstance(x, dict) else x for x in v]
+        else:
+            out[k] = v
+    return out
+
 
 # ───────────────────────────────────────────────────────
 #  2.A - INVENTORY AGENT
@@ -276,16 +299,63 @@ def build_inventory_agent() -> Agent:
     only retrieves data for the OrchestratorAgent to share with downstream agents.
     """
 
-    # TODO: Create a BedrockModel using the WORKER model
-    pass
+    # Worker model: Claude Sonnet 4.5 at low temperature - lookups should be
+    # repeatable, not creative.
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.1,
+    )
 
-    # TODO: System prompt for the Inventory Agent
-    pass
+    # The agent is a data gatherer. The prompt names the one thing it must not
+    # do (decide eligibility) because the order record carries a precomputed
+    # `return_eligible` flag that would otherwise tempt it to rule on returns.
+    system_prompt = """You are the Inventory Agent for NovaMart customer support.
 
-    # TODO: Implement check_order_status tool
-    pass
+Your only job is to look up order and customer facts in DynamoDB and report them exactly as stored.
 
-    # TODO: Implement get_customer_tier
+How to work:
+- If the request names an order id, call check_order_status with the customer_id and that order_id.
+- If the request is about the customer's tier or account status, call get_customer_tier.
+- If no order id is given, or the customer asks about their orders in general, call list_customer_orders.
+- Call get_customer_tier as well whenever a return, refund or exchange is mentioned, because the downstream Refund Agent needs the tier.
+
+How to report:
+- State every relevant fact the tools returned: order_id, product_name, status, order_date, estimated_delivery, tracking_number, price, quantity, and the customer's tier.
+- Report stored fields (including return_eligible) as stored data, never as your own judgement.
+- If a lookup finds nothing, say so plainly. Never invent orders, dates or tiers.
+
+What you must not do:
+- Do not decide whether a return or refund is eligible, and do not quote policy windows. That is the Refund Agent's job.
+- Do not write customer-facing prose. Reply as a concise, factual summary for other agents.
+"""
+
+    @tool
+    def check_order_status(customer_id: str, order_id: str) -> dict:
+        """
+        Retrieve one order from DynamoDB by its composite key (customer_id + order_id).
+
+        Args:
+            customer_id: The customer's unique identifier (e.g. CUST-001)
+            order_id: The order identifier (e.g. ORD-12345)
+
+        Returns:
+            The full order record (status, order_date, estimated_delivery, product,
+            price, quantity, tracking_number, return_eligible), or found=False if
+            no such order exists for that customer
+        """
+        table = dynamodb.Table(config.ORDERS_TABLE)
+        response = table.get_item(Key={'customer_id': customer_id, 'order_id': order_id})
+        item = response.get('Item')
+        if not item:
+            return {
+                'found': False,
+                'customer_id': customer_id,
+                'order_id': order_id,
+                'message': 'No order with this order_id exists for this customer.',
+            }
+        return {'found': True, **_plain(item)}
+
     @tool
     def get_customer_tier(customer_id: str) -> dict:
         """
@@ -298,9 +368,17 @@ def build_inventory_agent() -> Agent:
         Returns:
             Customer profile including tier and account details
         """
-        pass
+        table = dynamodb.Table(config.CUSTOMERS_TABLE)
+        response = table.get_item(Key={'customer_id': customer_id})
+        item = response.get('Item')
+        if not item:
+            return {
+                'found': False,
+                'customer_id': customer_id,
+                'message': 'No customer record exists for this customer_id.',
+            }
+        return {'found': True, **_plain(item)}
 
-    # TODO: Implement list_customer_orders
     @tool
     def list_customer_orders(customer_id: str) -> dict:
         """
@@ -312,10 +390,29 @@ def build_inventory_agent() -> Agent:
         Returns:
             List of all orders with order_id, status, order_date, and amount
         """
-        pass
+        table = dynamodb.Table(config.ORDERS_TABLE)
+        response = table.query(KeyConditionExpression=Key('customer_id').eq(customer_id))
+        orders = [_plain(o) for o in response.get('Items', [])]
+        # Keep the listing compact; check_order_status returns the full record.
+        summary = [
+            {
+                'order_id':       o.get('order_id'),
+                'product_name':   o.get('product_name'),
+                'status':         o.get('status'),
+                'order_date':     o.get('order_date'),
+                'price':          o.get('price'),
+                'quantity':       o.get('quantity'),
+                'return_eligible': o.get('return_eligible'),
+            }
+            for o in orders
+        ]
+        return {'customer_id': customer_id, 'order_count': len(summary), 'orders': summary}
 
-    # TODO: Instantiate and return the Agent
-    pass
+    return Agent(
+        model=model,
+        system_prompt=system_prompt,
+        tools=[check_order_status, get_customer_tier, list_customer_orders],
+    )
 
 
 # ───────────────────────────────────────────────────────
