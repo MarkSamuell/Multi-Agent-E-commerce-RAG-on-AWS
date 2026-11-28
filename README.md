@@ -11,6 +11,43 @@ A production-grade multi-agent customer support system built with the [Strands A
 
 ---
 
+## System Design
+
+The system follows an **Orchestrator → Workers** pattern: a central Orchestrator Agent routes each customer request to specialist worker agents. Each worker operates on one domain (inventory, policy, refunds, communication) and writes its findings to a shared DynamoDB `WorkflowState` record.
+
+### Agent Graph
+
+The Orchestrator (Claude Haiku) routes requests and manages WorkflowState. Four workers (Claude Sonnet) hang off it: InventoryAgent does DynamoDB lookups, PolicyAgent coordinates multi-agent RAG across three Bedrock Knowledge Base retrievers (Returns, Shipping, Warranty) that run in parallel, RefundAgent makes eligibility decisions, and CommunicationAgent composes the final response. Every worker writes to the `WorkflowStateTable`.
+
+<img width="784" height="655" alt="Agent graph: Orchestrator routing to four workers, PolicyAgent fanning out to three parallel KB retrievers, all writing to the DynamoDB WorkflowStateTable" src="diagrams/agent-graph.jpeg" />
+
+### Request Flow
+
+A typical return request (`"I want to return my order ORD-12345"`) moves through the system like this:
+
+1. Orchestrator calls `initialize_session()` to create the WorkflowState record.
+2. Orchestrator calls `route_to_inventory_agent()`. InventoryAgent runs `check_order_status()` and `get_customer_tier()`, writes its findings to WorkflowState, and returns the order facts.
+3. Orchestrator calls `route_to_refund_agent()`. RefundAgent reads the inventory context with `get_inventory_context()`, evaluates eligibility from tier and order date, runs `initiate_refund()`, and writes its decision.
+4. Orchestrator calls `route_to_communication_agent()`. CommunicationAgent reads everything with `get_full_workflow_context()`, composes the response, and writes it.
+5. The final response is returned through the Orchestrator to the customer.
+
+<img width="784" height="482" alt="Sequence diagram of a return request through Orchestrator, Inventory, Refund and Communication agents with WorkflowState writes" src="diagrams/request-flow.jpeg" />
+
+### Shared WorkflowState
+
+The WorkflowState record uses **optimistic locking**: every update carries an `expected_version` that must match the record's current `version`, so concurrent agents cannot overwrite each other's results. The record grows one column per agent:
+
+| State | Version | Columns present |
+|-------|---------|-----------------|
+| Created (`initialize_session()`) | 0 | `session_id`, `customer_id` |
+| InventoryPopulated | 1 | + `inventory_agent` |
+| RefundPopulated / PolicyPopulated | 2 | + `refund_agent` or `policy_agent`, depending on the route |
+| CommunicationPopulated | N | all agent columns populated; response delivered to the customer |
+
+<img width="784" height="849" alt="State diagram of the WorkflowState record from Created through InventoryPopulated, RefundPopulated or PolicyPopulated, to CommunicationPopulated" src="diagrams/workflow-state.jpeg" />
+
+---
+
 ## Architecture
 
 ```
