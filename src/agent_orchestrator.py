@@ -427,13 +427,37 @@ def build_refund_agent() -> Agent:
     WorkflowState and applies the correct policy window per customer tier.
     """
 
-    # TODO: Create a BedrockModel
-    pass
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.1,
+    )
 
-    # TODO: System prompt for the Refund Agent
-    pass
+    # The decision rule lives in the prompt; the tools only supply facts and
+    # record the outcome. `today` is injected by get_inventory_context because
+    # the model cannot know the current date on its own.
+    system_prompt = """You are the Refund Agent for NovaMart customer support.
 
-    # TODO: Implement get_inventory_context
+You decide whether a return/refund request is eligible and, if it is, you record the return.
+
+Decision process - follow these steps in order, every time:
+1. Call get_inventory_context with the session_id. It returns the facts the Inventory Agent gathered (order status, order_date, customer tier) plus today's date. Never decide without it.
+2. Determine the return window from the customer tier:
+   - Standard tier: 30 days from order_date
+   - Premium tier: 60 days from order_date
+3. Compute the days elapsed between order_date and today. The request is eligible only if days elapsed is within the window AND the order status is "delivered".
+   - Orders still "processing" or "shipped" cannot be returned yet; say the customer should wait for delivery.
+   - Orders already "cancelled", "return_requested" or "return_initiated" cannot be returned again.
+4. If eligible, call initiate_refund with the customer_id, order_id and the customer's reason. Quote the return_reference it returns.
+5. If not eligible, do NOT call initiate_refund. State the reason: which window applied, how many days have elapsed, or which status blocked it.
+
+Rules:
+- Use the tier-based window above, not the stored return_eligible flag; that flag does not account for tier.
+- Show your arithmetic briefly: order date, today's date, days elapsed, window applied.
+- If the inventory context is missing or has no matching order, say so and make no decision.
+- Reply as a concise decision summary for other agents: DECISION (approved/denied), order_id, tier, window, days elapsed, return_reference if any, and the reason. Do not write customer-facing prose.
+"""
+
     @tool
     def get_inventory_context(session_id: str) -> dict:
         """
@@ -445,9 +469,22 @@ def build_refund_agent() -> Agent:
         Returns:
             The inventory_agent field from WorkflowState, or empty dict if not yet set
         """
-        pass
+        state = _read_workflow_state(session_id)
+        if not state:
+            return {'found': False, 'session_id': session_id,
+                    'message': 'No WorkflowState exists for this session.'}
+        inventory = state.get('inventory_agent')
+        if not inventory:
+            return {'found': False, 'session_id': session_id,
+                    'message': 'InventoryAgent has not written its findings yet.'}
+        return {
+            'found':             True,
+            'session_id':        session_id,
+            'customer_id':       state.get('customer_id'),
+            'today':             time.strftime('%Y-%m-%d', time.gmtime()),
+            'inventory_context': inventory,
+        }
 
-    # TODO: Implement initiate_refund
     @tool
     def initiate_refund(customer_id: str, order_id: str, reason: str) -> dict:
         """
@@ -461,10 +498,54 @@ def build_refund_agent() -> Agent:
         Returns:
             Confirmation dict with return_reference number and instructions
         """
-        pass
+        table = dynamodb.Table(config.ORDERS_TABLE)
+        return_reference = f"RET-{uuid.uuid4().hex[:8].upper()}"
+        requested_at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        try:
+            table.update_item(
+                Key={'customer_id': customer_id, 'order_id': order_id},
+                UpdateExpression=(
+                    "SET #s = :status, return_reference = :ref, "
+                    "return_reason = :reason, return_requested_at = :ts"
+                ),
+                # `status` is a DynamoDB reserved word, hence the #s alias.
+                ExpressionAttributeNames={'#s': 'status'},
+                ExpressionAttributeValues={
+                    ':status': 'return_initiated',
+                    ':ref':    return_reference,
+                    ':reason': reason,
+                    ':ts':     requested_at,
+                },
+                # Refuse to upsert a phantom order if the key does not exist.
+                ConditionExpression='attribute_exists(order_id)',
+            )
+        except dynamodb.meta.client.exceptions.ConditionalCheckFailedException:
+            return {
+                'success': False,
+                'customer_id': customer_id,
+                'order_id': order_id,
+                'message': 'No such order for this customer; nothing was changed.',
+            }
+        return {
+            'success':          True,
+            'customer_id':      customer_id,
+            'order_id':         order_id,
+            'return_reference': return_reference,
+            'new_status':       'return_initiated',
+            'requested_at':     requested_at,
+            'instructions': (
+                'A prepaid return label will be emailed within 24 hours. Pack the item '
+                'in its original packaging and drop it at any carrier location within '
+                '14 days. The refund is issued to the original payment method 5-7 '
+                'business days after the warehouse receives the item.'
+            ),
+        }
 
-    # TODO: Instantiate and return the Agent
-    pass
+    return Agent(
+        model=model,
+        system_prompt=system_prompt,
+        tools=[get_inventory_context, initiate_refund],
+    )
 
 
 # ───────────────────────────────────────────────────────
