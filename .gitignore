@@ -1,0 +1,27 @@
+# macOS Finder metadata
+.DS_Store
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Virtual environments -- rebuilt from requirements, never shared
+venv/
+.venv/
+
+# Secrets. AWS credentials live in ~/.aws-personal/ and must never reach a commit.
+.env
+*.pem
+
+# AgentCore build artifacts (dependencies.zip alone is ~50 MB)
+.bedrock_agentcore/
+
+# AgentCore per-project config -- records absolute paths, account id, role ARNs
+.bedrock_agentcore.yaml
+
+# Chat transcripts -- carry account ids and ARNs
+.kiro/chats/
+
+# Working context file -- accumulates account ids, ARNs and cost figures.
+# Kept local only; course-notes.md stays scrubbed and is fine to publish.
+.kiro/context.md
