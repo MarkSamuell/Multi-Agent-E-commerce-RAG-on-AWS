@@ -1347,21 +1347,45 @@ def deploy_to_agentcore_runtime(
     # Stage the code the CLI packages (src modules + config.py + pyproject.toml).
     agentcore_cli.stage_runtime_code()
 
-    # TODO: Configure and deploy the runtime with the AgentCore CLI
-    # 1. Build the runtime environment variables dict `runtime_env` with:
-    #      AWS_REGION, PROJECT_NAME (config.AWS_REGION / config.PROJECT_NAME),
-    #      RETURNS_KB_ID, SHIPPING_KB_ID, WARRANTY_KB_ID (from config),
-    #      AGENT_LOG_GROUP (config.AGENT_LOG_GROUP), and the guardrail
-    #      (GUARDRAIL_ID = guardrail_id, GUARDRAIL_VERSION = guardrail_version)
-    # 2. Write the runtime settings to agentcore/agentcore.json with
-    #      agentcore_cli.configure_runtime(env_vars=runtime_env,
-    #                                      network_mode='PUBLIC',
-    #                                      protocol='HTTP',
-    #                                      execution_role_arn=config.AGENTCORE_ROLE_ARN)
-    # 3. Deploy:  agentcore_cli.deploy()        (runs `agentcore deploy -y`)
-    # 4. Read the ARN the CLI recorded:
-    #      runtime_arn = agentcore_cli.deployed_runtime_arn()
-    runtime_arn = None
+    # 1. Runtime environment. Inside the runtime, config.py reads these
+    #    instead of .env: the KB IDs and the guardrail pair are what make the
+    #    deployed graph behave like the local one. configure_runtime() skips
+    #    empty values, so KB IDs that are not yet known are simply absent and
+    #    get added when deploy is re-run after Task 5.
+    runtime_env = {
+        'AWS_REGION':        config.AWS_REGION,
+        'PROJECT_NAME':      config.PROJECT_NAME,
+        'RETURNS_KB_ID':     config.RETURNS_KB_ID,
+        'SHIPPING_KB_ID':    config.SHIPPING_KB_ID,
+        'WARRANTY_KB_ID':    config.WARRANTY_KB_ID,
+        'AGENT_LOG_GROUP':   config.AGENT_LOG_GROUP,
+        'GUARDRAIL_ID':      guardrail_id,
+        'GUARDRAIL_VERSION': guardrail_version,
+    }
+    missing_kbs = [k for k in ('RETURNS_KB_ID', 'SHIPPING_KB_ID', 'WARRANTY_KB_ID')
+                   if not runtime_env[k]]
+    if missing_kbs:
+        print(f"  [Note] {', '.join(missing_kbs)} not set - the runtime will be deployed "
+              "without them; re-run deploy after creating the Knowledge Bases (Task 5).")
+
+    # 2. Write the runtime settings into agentcore/agentcore.json. PUBLIC
+    #    network (no VPC in this project), HTTP protocol (the entry point
+    #    serves /invocations), and the stack's execution role so the CLI does
+    #    not create its own.
+    agentcore_cli.configure_runtime(
+        env_vars=runtime_env,
+        network_mode='PUBLIC',
+        protocol='HTTP',
+        execution_role_arn=config.AGENTCORE_ROLE_ARN,
+    )
+    print(f"  Runtime configured: PUBLIC / HTTP, role {config.AGENTCORE_ROLE_ARN.rsplit('/', 1)[-1]}, "
+          f"{len([v for v in runtime_env.values() if v])} environment variables")
+
+    # 3. Package build/runtime/ and create or update the runtime via CDK.
+    agentcore_cli.deploy()
+
+    # 4. The CLI records the ARN in agentcore/.cli/deployed-state.json.
+    runtime_arn = agentcore_cli.deployed_runtime_arn()
 
     if not runtime_arn:
         raise NotImplementedError("deploy_to_agentcore_runtime: AgentCore CLI deployment not implemented")
@@ -1395,16 +1419,25 @@ def configure_memory(runtime_arn: str) -> str:
             print(f"AgentCore Memory already exists: {memory_arn}")
             return memory_arn
 
-    # TODO: Create AgentCore Memory
-    # Use agentcore_control.create_memory() with:
-    #   - name (memory_name) and a description
-    #   - eventExpiryDuration = 7   (days)
-    #   - memoryStrategies = [{'summaryMemoryStrategy': {
-    #         'name': 'SessionSummary',
-    #         'namespaces': ['/summaries/{actorId}/{sessionId}']}}]
-    #   - clientToken (e.g. str(uuid.uuid4())) for idempotency
-    # Store the API response in `response`.
-    response = None
+    # Create the memory resource. SESSION_SUMMARY = summaryMemoryStrategy: the
+    # service summarises each session's events asynchronously into the
+    # namespace below, keyed by actor and session, so a returning customer's
+    # earlier turns can be recalled without replaying the raw transcript.
+    # Events expire after 7 days (API range is 3-3650).
+    response = agentcore_control.create_memory(
+        name=memory_name,
+        description="NovaMart customer support: per-session conversation summaries",
+        eventExpiryDuration=7,
+        memoryStrategies=[{
+            'summaryMemoryStrategy': {
+                'name':       'SessionSummary',
+                'namespaces': ['/summaries/{actorId}/{sessionId}'],
+            },
+        }],
+        # Idempotency token: a retry of this exact request returns the same
+        # resource instead of creating a second one.
+        clientToken=str(uuid.uuid4()),
+    )
 
     if response is None:
         raise NotImplementedError("configure_memory: create_memory() not implemented")
@@ -1442,18 +1475,39 @@ def configure_observability(runtime_arn: str) -> None:
                           sampling percentage; runtime env AGENT_TRACING_ENABLED /
                           AGENT_TRACE_SAMPLING_RATE
     """
-    # TODO: Build the logging configuration
-    # logging_configuration = {
-    #     'cloudWatchConfig': {'logGroupName': config.AGENT_LOG_GROUP,
-    #                          'logLevel': 'INFO', 'enabled': True},
-    #     'xRayConfig':       {'enabled': True, 'samplingRate': 1.0},
-    # }
-    # Then apply it:  summary = apply_observability_config(runtime_arn, logging_configuration)
-    # Wrap the call in try/except - on success print the CloudWatch log group
-    # and the X-Ray sampling rate; on exception print
-    #   "[Note] Observability configuration failed: <e>"
+    # The configuration is declarative; apply_observability_config() turns it
+    # into AWS state (log group, CloudWatch Transaction Search at the sampling
+    # percentage, runtime env vars applied with a second `agentcore deploy`).
+    # 100% sampling is right for a graded dev system where every request
+    # must appear on the Service Map; production would drop this to ~0.05.
+    logging_configuration = {
+        'cloudWatchConfig': {
+            'logGroupName': config.AGENT_LOG_GROUP,
+            'logLevel':     'INFO',
+            'enabled':      True,
+        },
+        'xRayConfig': {
+            'enabled':      True,
+            'samplingRate': 1.0,
+        },
+    }
 
-    pass
+    try:
+        summary = apply_observability_config(runtime_arn, logging_configuration)
+    except Exception as e:
+        # Observability is step 5 of 6; a failure here must not undo the
+        # runtime deployment that already succeeded. Report and continue.
+        print(f"  [Note] Observability configuration failed: {e}")
+        return
+
+    print(f"  CloudWatch logs : {summary.get('log_group')} (INFO)")
+    xray = summary.get('xray') or {}
+    rate = logging_configuration['xRayConfig']['samplingRate']
+    print(f"  X-Ray tracing   : enabled, sampling rate {rate:.0%}"
+          + (f" - {xray}" if xray else ""))
+    env = summary.get('runtime_env') or {}
+    if env:
+        print("  Runtime env     : " + ", ".join(f"{k}={v}" for k, v in env.items()))
 
 
 # ═══════════════════════════════════════════════════════
