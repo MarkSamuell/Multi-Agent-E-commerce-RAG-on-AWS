@@ -50,6 +50,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from strands import Agent, tool
 from strands.models import BedrockModel
 from strands.hooks import BeforeInvocationEvent
+from strands.tools.executors import SequentialToolExecutor
 from boto3.dynamodb.conditions import Key
 
 import config
@@ -940,6 +941,7 @@ Mixed requests: if one message both asks about a policy and about an order, run 
 Hard constraints:
 - You must never write the customer-facing response yourself. The Communication Agent writes it; your final message after the tools finish should be a one-line note such as "Routing complete; response composed by the Communication Agent."
 - Never skip initialize_session, never skip route_to_communication_agent, never call route_to_refund_agent before route_to_inventory_agent.
+- Call one tool at a time and wait for its result before deciding the next call. Never batch route_to_communication_agent with another routing call; it must run after every other specialist has finished.
 - Do not invent order ids, customer ids or session ids. If the customer did not give an order id, the Inventory Agent will list their orders.
 """
 
@@ -1131,6 +1133,10 @@ Hard constraints:
         model=model,
         system_prompt=system_prompt,
         hooks=[_SessionGuard()],
+        # Strands runs multiple tool calls from one model turn concurrently by
+        # default. Routing is order-dependent (refund needs inventory, the
+        # reply needs everything), so force sequential execution.
+        tool_executor=SequentialToolExecutor(),
         tools=[
             initialize_session,
             route_to_inventory_agent,
