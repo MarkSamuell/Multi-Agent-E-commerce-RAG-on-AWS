@@ -552,6 +552,66 @@ Rules:
 #  2.C - POLICY AGENT - MULTI-AGENT RAG
 # ───────────────────────────────────────────────────────
 
+def _dedup_passages(passages: list[dict], near: float = 0.85,
+                    per_doc: int = 2, top_n: int = 6) -> list[dict]:
+    """
+    Merge passages from several Knowledge Bases, drop duplicates, rank by score.
+
+    Passages are visited in descending score order, so whenever two copies of
+    the same content appear (e.g. customer_tiers.txt is indexed in all three
+    KBs), the highest-scoring copy is the one kept. Each kept passage records
+    in `also_in` every domain that returned a copy.
+
+    Duplicate tests, cheapest first:
+      exact - normalised text (lower-case, whitespace collapsed) is identical
+      near  - Jaccard similarity of word sets >= `near` (catches overlapping
+              chunks of one document)
+
+    Then at most `per_doc` chunks per source document (keyed on file name, so
+    the three S3 URIs of customer_tiers.txt count as one document), and the
+    top `top_n` overall.
+
+    Scores are comparable across KBs only because all three use the same
+    embedding model and store type; with mixed models this ranking would be
+    meaningless.
+    """
+    def _norm(text: str) -> str:
+        return re.sub(r'\s+', ' ', text.lower()).strip()
+
+    def _words(text: str) -> set:
+        return set(re.findall(r'[a-z0-9]+', text.lower()))
+
+    def _doc(source: str) -> str:
+        return source.rsplit('/', 1)[-1]
+
+    kept: list[dict] = []
+    per_doc_count: dict[str, int] = {}
+
+    for p in sorted(passages, key=lambda r: r.get('score', 0.0), reverse=True):
+        n, w = _norm(p['text']), _words(p['text'])
+        duplicate_of = None
+        for k in kept:
+            if k['_norm'] == n:
+                duplicate_of = k
+                break
+            if w and k['_words']:
+                jaccard = len(w & k['_words']) / len(w | k['_words'])
+                if jaccard >= near:
+                    duplicate_of = k
+                    break
+        if duplicate_of is not None:
+            duplicate_of['also_in'].add(p['domain'])
+            continue
+
+        d = _doc(p['source'])
+        if per_doc_count.get(d, 0) >= per_doc:
+            continue
+        per_doc_count[d] = per_doc_count.get(d, 0) + 1
+        kept.append({**p, '_norm': n, '_words': w, 'also_in': {p['domain']}})
+
+    return kept[:top_n]
+
+
 def build_policy_agent() -> Agent:
     """
     Build the Policy Agent - a multi-agent RAG system.
@@ -582,10 +642,27 @@ Rules:
 - If the tool reports a retrieval error, relay the error text verbatim.
 """
 
+    # Side channel: the retriever tools hand formatted text to their sub-agent
+    # (so the agents behave as agents) but also stash the structured results
+    # here, because dedup and ranking need scores and sources, which the
+    # sub-agents' prose output no longer carries. Guarded by a lock since the
+    # three tools run on different threads; `extend` because a sub-agent may
+    # call its tool more than once.
+    _raw_lock = threading.Lock()
+    _raw_results: dict[str, list[dict]] = {}
+
+    def _capture(domain: str, results: list[dict]) -> None:
+        with _raw_lock:
+            _raw_results.setdefault(domain, []).extend(
+                {**r, 'domain': domain}
+                for r in results if r.get('source') != 'error'
+            )
+
     @tool
     def retrieve_returns_policy(query: str) -> str:
         """Retrieve relevant passages from the Returns Policy knowledge base."""
         results = retrieve_from_knowledge_base(config.RETURNS_KB_ID, query)
+        _capture('Returns', results)
         return format_kb_results(results)
 
     returns_retriever = Agent(
@@ -598,6 +675,7 @@ Rules:
     def retrieve_shipping_policy(query: str) -> str:
         """Retrieve relevant passages from the Shipping Policy knowledge base."""
         results = retrieve_from_knowledge_base(config.SHIPPING_KB_ID, query)
+        _capture('Shipping', results)
         return format_kb_results(results)
 
     shipping_retriever = Agent(
@@ -610,6 +688,7 @@ Rules:
     def retrieve_warranty_policy(query: str) -> str:
         """Retrieve relevant passages from the Warranty Policy knowledge base."""
         results = retrieve_from_knowledge_base(config.WARRANTY_KB_ID, query)
+        _capture('Warranty', results)
         return format_kb_results(results)
 
     warranty_retriever = Agent(
@@ -637,6 +716,8 @@ Rules:
             'Shipping': shipping_retriever,
             'Warranty': warranty_retriever,
         }
+        with _raw_lock:
+            _raw_results.clear()
 
         # ── Trace: show parallel KB dispatch to learners ──────────────────
         trace.kb_start({
@@ -679,13 +760,34 @@ Rules:
         for domain in ['Returns', 'Shipping', 'Warranty']:
             trace.kb_result(domain, results.get(domain, '[No results]'))
 
-        # Fixed domain order so the coordinator sees a stable layout
-        # regardless of which thread finished first.
-        sections = [
-            f"=== {domain} Policy KB ===\n{results.get(domain, '[No results]')}"
-            for domain in ['Returns', 'Shipping', 'Warranty']
+        # Merge the structured passages from all three KBs, drop duplicates
+        # (highest-scoring copy wins), rank by relevance. The sub-agents'
+        # prose went to the trace above; the coordinator gets ranked data.
+        with _raw_lock:
+            merged = [
+                p for domain in ['Returns', 'Shipping', 'Warranty']
+                for p in _raw_results.get(domain, [])
+            ]
+        ranked = _dedup_passages(merged)
+
+        if not ranked:
+            errors = [
+                f"{d}: {results[d]}" for d in ['Returns', 'Shipping', 'Warranty']
+                if 'failed' in results.get(d, '').lower()
+            ]
+            note = ("\nRetriever errors:\n" + "\n".join(errors)) if errors else ""
+            return ("No relevant policy passages found in any knowledge base "
+                    f"({len(merged)} raw passages before dedup).{note}")
+
+        lines = [
+            f"[Passage {i} | score {p['score']:.3f} | "
+            f"KB: {'/'.join(sorted(p['also_in']))} | "
+            f"doc: {p['source'].rsplit('/', 1)[-1]}]\n{p['text']}"
+            for i, p in enumerate(ranked, 1)
         ]
-        return "\n\n".join(sections)
+        header = (f"{len(ranked)} passages after dedup "
+                  f"(from {len(merged)} retrieved across 3 KBs), ranked by relevance:")
+        return header + "\n\n" + "\n\n".join(lines)
 
     coordinator_model = BedrockModel(
         model_id=config.WORKER_MODEL_ID,
@@ -698,14 +800,14 @@ Rules:
 You answer questions about NovaMart's policies using retrieved policy documents, never from memory.
 
 How to work:
-1. Always call search_all_policies first, passing the customer's question as the query. It searches the Returns, Shipping and Warranty knowledge bases in parallel and returns passages from each.
-2. Read all three sections. Use the passages that actually address the question; ignore sections that are irrelevant to it.
-3. Synthesize a grounded answer: state the rule, the numbers (days, rates, durations) and any tier differences exactly as the passages give them, and name which policy (Returns, Shipping or Warranty) each fact comes from.
-4. Customer-tier information appears in all three knowledge bases. State it once, not three times.
+1. Always call search_all_policies first, passing the customer's question as the query. It searches the Returns, Shipping and Warranty knowledge bases in parallel, removes duplicate passages, and returns the remaining passages ranked by relevance. Each passage is tagged with its score, the knowledge base(s) it came from (KB:), and its source document (doc:).
+2. Read the ranked passages. Higher-ranked passages are more relevant to the question; use the ones that actually address it and ignore the rest.
+3. Synthesize a grounded answer: state the rule, the numbers (days, rates, durations) and any tier differences exactly as the passages give them, and name which policy (Returns, Shipping or Warranty) each fact comes from, using the KB tag.
+4. A passage tagged with several KBs (e.g. KB: Returns/Shipping/Warranty) is shared policy text such as customer-tier definitions. State it once.
 
 Rules:
-- If no section contains relevant passages, say that the policy documents do not cover this question. Do not guess or fill gaps with general knowledge.
-- If a section reports a retrieval error, mention that this knowledge base was unavailable and answer from the others.
+- If no passages are returned, say that the policy documents do not cover this question. Do not guess or fill gaps with general knowledge.
+- If the tool reports retriever errors, mention that the named knowledge base was unavailable and answer from the passages you did get.
 - You only know policy text. You have no access to customer accounts or orders; if asked about a specific customer or order, say that is outside your scope.
 - Reply as a concise, factual summary for other agents, not as customer-facing prose.
 """
