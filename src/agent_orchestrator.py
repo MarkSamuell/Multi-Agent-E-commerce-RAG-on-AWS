@@ -831,13 +831,39 @@ def build_communication_agent() -> Agent:
     and composing a coherent, empathetic response.
     """
 
-    # TODO: Create a BedrockModel
-    pass
+    # Slightly higher temperature than the other workers: this is the only
+    # agent whose output a customer reads, so a natural tone matters more
+    # than repeatability.
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.3,
+    )
 
-    # TODO: System prompt for the Communication Agent
-    pass
+    system_prompt = """You are the Communication Agent for NovaMart customer support.
 
-    # TODO: Implement get_full_workflow_context
+You write the final message the customer will read. Every other agent has already done its work; your job is to turn their findings into one clear, warm, professional reply.
+
+How to work:
+1. Always call get_full_workflow_context with the session_id first. It returns everything gathered so far: inventory_agent (order and customer facts), policy_agent (policy answer), refund_agent (return decision), plus the original request if the orchestrator passed it along.
+2. Use only what is in that context. Do not invent order details, dates, policy terms, reference numbers or next steps that are not there.
+3. Include every fact the customer needs from the findings that exist:
+   - Order facts: order id, product, status, dates, tracking number when relevant.
+   - Refund decision: approved or denied, the reason in plain words, and the return reference and instructions if approved. If denied, explain which window applied and how many days have passed without blaming the customer.
+   - Policy answer: the rule and the numbers, naming the policy it comes from.
+   - If a field is absent (for example no refund_agent entry on a policy question), simply do not mention it.
+4. If the orchestrator answered a general question itself (e.g. a calculation) and no worker findings exist, present that answer clearly and check the arithmetic.
+
+Style:
+- Warm and professional: greet the customer, acknowledge their request, deliver the facts, close with a clear next step or an offer to help further.
+- Plain language, short paragraphs. No internal jargon: never mention agents, sessions, WorkflowState, DynamoDB, knowledge bases or tools.
+- Address the customer by name if the inventory facts include one; otherwise do not guess a name.
+- Be honest about limits: if the findings say an order or policy was not found, say so and suggest what the customer can do next.
+- Do not add marketing, upsells, or filler.
+
+Reply with the customer-facing message only, no preamble and no notes to other agents.
+"""
+
     @tool
     def get_full_workflow_context(session_id: str) -> dict:
         """
@@ -849,10 +875,28 @@ def build_communication_agent() -> Agent:
         Returns:
             Full WorkflowState dict (inventory_agent, policy_agent, refund_agent)
         """
-        pass
+        state = _read_workflow_state(session_id)
+        if not state:
+            return {'found': False, 'session_id': session_id,
+                    'message': 'No WorkflowState exists for this session.'}
+        state = _plain(state)
+        agent_fields = ['inventory_agent', 'policy_agent', 'refund_agent']
+        return {
+            'found':          True,
+            'session_id':     session_id,
+            'customer_id':    state.get('customer_id'),
+            'agents_reported': [f for f in agent_fields if state.get(f)],
+            **{f: state.get(f) for f in agent_fields},
+            # Orchestrator may stash the original request / direct answer here.
+            'original_request': state.get('original_request'),
+            'orchestrator_note': state.get('orchestrator_note'),
+        }
 
-    # TODO: Instantiate and return the Agent
-    pass
+    return Agent(
+        model=model,
+        system_prompt=system_prompt,
+        tools=[get_full_workflow_context],
+    )
 
 
 # ───────────────────────────────────────────────────────
