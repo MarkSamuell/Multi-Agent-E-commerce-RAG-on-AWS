@@ -1,8 +1,17 @@
 # NovaMart capstone: project requirements
 
 Udacity School of AI, Course 3.3 (*Multi-Agent Systems and Protocol Integration on AWS*), Capstone 3.3.18.
-This file restates the brief, then maps every deliverable to the exact function, test, and AWS resource
-it depends on, as verified against the starter kit in this repo on 2026-11-28.
+
+**Authoritative starter:** https://github.com/udacity/cd14764-aws-agentic-c3-classroom/tree/main/project
+(`project/starter/`). This file restates the brief, then maps every deliverable to the exact function,
+test and AWS resource it depends on, verified against that repository on 2026-11-29.
+
+> **Revision note.** The starter first dropped into this repo (2026-11-28) was an older revision:
+> a plain S3 bucket for vectors, a direct `create_agent_runtime()` deploy with a placeholder zip,
+> MCP protocol, a "compatibility patch" that faked the Task 4/6 test responses, and no
+> `agentcore_cli.py` / `agent_observability.py`. The lesson text and the GitHub repo describe the newer
+> revision documented here. On 2026-11-29 the repo was re-based onto upstream; the foundation stack
+> deployed from the old template must be redeployed with the new one (see section 6).
 
 ---
 
@@ -11,231 +20,214 @@ it depends on, as verified against the starter kit in this repo on 2026-11-28.
 **Role:** Enterprise AI Solutions Architect at NovaMart, a fictional e-commerce company.
 
 **Problem:** The support team handles thousands of daily requests (order status, returns and refunds,
-policy questions). Agents manually look up orders, cross-reference policies, and draft responses. The
-process is slow, inconsistent, and error-prone.
+policy questions). Agents manually look up orders, cross-reference policies and draft responses; the
+process is slow, inconsistent and error-prone.
 
-**Challenge:** Build the AI layer that, without human intervention:
-
-1. understands the customer's request,
-2. gathers information from multiple data sources,
-3. decides according to company policy,
-4. composes a professional response,
-
-while routing each request type to the right specialist, enforcing enterprise safety guardrails, and
-giving full observability into every decision.
+**Challenge:** Build the AI layer that, without human intervention: understands the request, gathers
+information from multiple data sources, decides according to company policy and composes a professional
+response, while routing each request type to the right specialist, enforcing safety guardrails and giving
+full observability into every decision.
 
 ## 2. Product
 
-A five-agent system on Amazon Bedrock AgentCore with the Strands Agents SDK, in an Orchestrator -> Workers
-hierarchy. Deployed to AgentCore Runtime with Bedrock Guardrails, session memory, and CloudWatch/X-Ray.
+Five Strands agents on Amazon Bedrock AgentCore in an Orchestrator -> Workers hierarchy, deployed to
+AgentCore Runtime with Bedrock Guardrails, AgentCore Memory and CloudWatch/X-Ray.
 
 | Agent | Model (`config.py`) | Temp | Role | Tools |
 | --- | --- | --- | --- | --- |
 | OrchestratorAgent | `ORCHESTRATOR_MODEL_ID` = Claude Haiku 4.5 | 0.0 | Routes requests, owns session lifecycle, never decides eligibility, never writes the final reply | `initialize_session`, `route_to_inventory_agent`, `route_to_policy_agent`, `route_to_refund_agent`, `route_to_communication_agent` |
-| InventoryAgent | `WORKER_MODEL_ID` = Claude Sonnet 4.5 | 0.1 | Fetches order and customer facts from DynamoDB; data gatherer only | `check_order_status`, `get_customer_tier`, `list_customer_orders` |
-| PolicyAgent | Sonnet 4.5 | 0.2 | Multi-agent RAG coordinator; fans out to three retriever sub-agents in parallel (`ThreadPoolExecutor(max_workers=3)`), merges and dedups | `search_all_policies` (internally: `retrieve_returns_policy`, `retrieve_shipping_policy`, `retrieve_warranty_policy`) |
-| RefundAgent | Sonnet 4.5 | 0.1 | Applies return eligibility: Standard 30-day window, Premium 60-day window | `get_inventory_context`, `initiate_refund` |
-| CommunicationAgent | Sonnet 4.5 | 0.3 | Always the last step; reads full WorkflowState, composes customer-facing text | `get_full_workflow_context` |
+| InventoryAgent | `WORKER_MODEL_ID` = Claude Sonnet 4.5 | 0.1 | Order and customer facts from DynamoDB; data gatherer only | `check_order_status`, `get_customer_tier`, `list_customer_orders` |
+| PolicyAgent | Sonnet 4.5 | 0.2 | Multi-agent RAG coordinator; three retriever sub-agents (temp 0.0) in parallel via `ThreadPoolExecutor`, merged and deduplicated | `search_all_policies` (internally `retrieve_returns_policy`, `retrieve_shipping_policy`, `retrieve_warranty_policy`) |
+| RefundAgent | Sonnet 4.5 | 0.1 | Return eligibility: Standard 30-day window, Premium 60-day window | `get_inventory_context`, `initiate_refund` |
+| CommunicationAgent | Sonnet 4.5 | 0.3 | Always last; reads full WorkflowState, writes the customer-facing text | `get_full_workflow_context` |
 
-> The diagrams and starter README say "Claude 3 Haiku / Sonnet". `config.py` lines 33 and 36 actually pin
-> `us.anthropic.claude-haiku-4-5-20251001-v1:0` and `us.anthropic.claude-sonnet-4-5-20250929-v1:0`.
-> `tests/test_agent.py` only checks for the substrings `haiku` and `sonnet`, so either generation passes.
-> Use the `config.py` constants; do not hardcode model IDs.
+The diagrams say "Claude 3 Haiku / Sonnet"; `config.py` pins Haiku 4.5 and Sonnet 4.5 and the tests only
+check the substrings `haiku` / `sonnet`. Use the `config.py` constants.
 
-### Orchestrator routing rules (must be enforced in its system prompt)
+### Orchestrator routing rules (enforced in its system prompt)
 
 | # | Trigger | Action |
 | --- | --- | --- |
-| 1 | Every request | Call `initialize_session` first |
+| 1 | Every request | `initialize_session` first |
 | 2 | Order status / return / refund | `route_to_inventory_agent` then `route_to_refund_agent` |
 | 3 | Policy meaning (windows, rates, terms) | `route_to_policy_agent` |
-| 4 | Account questions ("what is my tier?", "am I premium?") | `route_to_inventory_agent`, **never** `route_to_policy_agent` |
-| 5 | Math / calculation | Answer directly, no worker routing |
-| 6 | Every request, last step | `route_to_communication_agent`; the Orchestrator never writes the final reply itself |
+| 4 | Account questions ("what is my tier?") | `route_to_inventory_agent` only, never Policy |
+| 5 | Math / calculation | No specialist; Orchestrator -> Communication |
+| 6 | Every request, last | `route_to_communication_agent`; Orchestrator never writes the reply itself |
 
-### Request flow scenarios (from `diagrams/request-flow-scenarios.png`)
+### Request flow scenarios (Task 7)
 
 | Scenario | Example | Path |
 | --- | --- | --- |
-| 1. Order / return | "I want to return my order ORD-12345" | Orchestrator -> Inventory (`check_order_status`, `get_customer_tier`) -> Orchestrator -> Refund (`get_inventory_context`, `initiate_refund`) -> Orchestrator -> Communication |
-| 2. Policy question | "What is the return policy for premium customers?" | Orchestrator -> Policy (3 KB retrievers in parallel) -> Orchestrator -> Communication |
-| 3. Math | "How much are 5 items at $29.99 with 10% off?" | Orchestrator answers directly -> Communication |
+| Order / return | `I want to return my order ORD-27176` (CUST-001) | Orchestrator -> Inventory -> Refund -> Communication |
+| Policy question | `What is the return policy for premium customers?` | Orchestrator -> Policy (3 parallel KB retrievers) -> Communication |
+| Math | `How much are 5 items at $29.99 with 10% off?` | Orchestrator -> Communication only |
 
 ### Shared WorkflowState (DynamoDB `udacity-agentcore-workflow-state`, PK `session_id`, TTL 24 h)
 
-| Field | Type | Written by |
-| --- | --- | --- |
-| `session_id` | String (PK) | Orchestrator (`initialize_session`) |
-| `customer_id` | String | Orchestrator |
-| `version` | Number | All agents; optimistic-locking counter incremented on each write |
-| `created_at` | String ISO-8601 UTC | Orchestrator |
-| `ttl` | Number, Unix epoch | Orchestrator (24 h after creation) |
-| `inventory_agent` | String | `route_to_inventory_agent` |
-| `policy_agent` | String | `route_to_policy_agent` |
-| `refund_agent` | String | `route_to_refund_agent` |
-| `communication_agent` | String | `route_to_communication_agent` |
-
-The three helpers are pre-written and must not be modified: `_create_workflow_state`,
-`_read_workflow_state`, `_update_workflow_state(session_id, updates, expected_version)` (conditional
-write on `version`, retries after a fresh read on conflict).
+Fields: `session_id`, `customer_id`, `version` (optimistic-locking counter), `created_at`, `ttl`, then one
+column per agent (`inventory_agent`, `policy_agent`, `refund_agent`, `communication_agent`) written by the
+matching `route_to_*` tool. Pre-written helpers, not to be modified: `_create_workflow_state`,
+`_read_workflow_state`, `_update_workflow_state(session_id, updates, expected_version)` (conditional write
+on `version`, retried after a fresh read on conflict).
 
 ## 3. Deliverables
 
-| # | Deliverable | Where it lives | Verified by |
-| --- | --- | --- | --- |
-| 1 | `src/agent_orchestrator.py` with every TODO implemented (Tasks 2, 3, 4, 6) | this repo | `python tests/test_agent.py all` |
-| 2 | Three Bedrock Knowledge Bases, created in the console, data sources synced (Task 5) | AWS account | `python tests/test_agent.py task5` |
-| 3 | Populated `.env`: KB IDs, `AGENTCORE_RUNTIME_ARN`, `GUARDRAIL_ID`, `GUARDRAIL_VERSION` | local, gitignored; submitted separately | `python config.py` |
-| 4 | X-Ray Service Map screenshot of one end-to-end request through the multi-agent system (Task 6/7) | `docs/` (to be added) | manual |
+| # | Deliverable | Verified by |
+| --- | --- | --- |
+| 1 | `src/agent_orchestrator.py` with every TODO implemented (Tasks 2, 3, 4, 6) | `python tests/test_agent.py all` = 120/120 |
+| 2 | Three Bedrock Knowledge Bases on the stack's S3 Vectors indexes, data sources synced (Task 5) | `task5` |
+| 3 | Populated `.env`: KB IDs, `AGENTCORE_RUNTIME_ARN`, `GUARDRAIL_ID`, `GUARDRAIL_VERSION` | `python config.py` |
+| 4 | Screenshot: `test_agent.py all` showing 120 points | manual |
+| 5 | Screenshot: X-Ray Service Map after `python src/agent_orchestrator.py test`, showing `NovaMart-Orchestrator` -> workers (-> Knowledge Base) | manual |
 
 ## 4. Tasks, mapped to code and tests
 
-Task numbering follows the starter README; there is no Task 1 in the student scope.
+Task numbering follows the starter README; there is no Task 1 in the student scope. Point values are
+from `tests/test_agent.py` (total 120).
 
-### Task 2: multi-agent graph (`src/agent_orchestrator.py` lines 271-620)
+### Task 2: multi-agent graph (40 pts)
 
-Implement the five `build_*_agent()` functions and their tools. The test checks:
+Implement the five `build_*_agent()` functions. The `@tool` decorator is imported from
+`agent_observability`, not `strands`: it is Strands' `@tool` wrapped so each call becomes an X-Ray
+subsegment. `build_agent_graph()` (pre-written) builds all five and calls `_apply_guardrail()`.
 
-| Test | Points | Assertion |
+| Test | Pts | Assertion |
 | --- | --- | --- |
-| 2.1 | 5 | `build_inventory_agent()` returns an `Agent` |
-| 2.2 | 5 | InventoryAgent has exactly 3 tools |
-| 2.3 | 5 | `build_policy_agent()` returns an `Agent` |
-| 2.4 | 5 | PolicyAgent has exactly 1 tool (`search_all_policies`) |
-| 2.5 | 5 | `build_orchestrator_agent(inventory, refund, policy, comm)` returns an `Agent` |
-| 2.6 | 5 | Orchestrator has exactly 5 tools |
-| 2.7 | 10 | Orchestrator model id contains `haiku`; Inventory model id contains `sonnet` |
+| 2.1 / 2.3 / 2.5 | 5 each | Inventory, Policy, Orchestrator builders return an `Agent` |
+| 2.2 / 2.4 / 2.6 | 5 each | exactly 3 / 1 / 5 tools |
+| 2.7 | 10 | Orchestrator model id contains `haiku`, Inventory `sonnet` |
+| 2.8 | 0 | static check: `search_all_policies` uses `ThreadPoolExecutor` |
 
-TODO sites: Inventory 279-317, Refund 333-369, Policy 386-471, Communication 487-507, Orchestrator 525-615.
-`search_all_policies` must fan out via `ThreadPoolExecutor` to the three retriever sub-agents, each calling
-`retrieve_from_knowledge_base` / `format_kb_results` from `src/bedrock_kb_retrieval.py` against
-`config.RETURNS_KB_ID` / `SHIPPING_KB_ID` / `WARRANTY_KB_ID`, then merge and deduplicate by relevance.
+### Task 3: guardrail and runtime (20 pts)
 
-Manual check: `python tests/test_agent.py task2`, then `python src/agent_orchestrator.py chat` and walk the
-three scenarios above.
+`create_guardrail()` via `bedrock.create_guardrail()`: content filters SEXUAL/VIOLENCE/HATE HIGH,
+INSULTS/MISCONDUCT MEDIUM (input and output); PII CREDIT_DEBIT_CARD_NUMBER + US_SOCIAL_SECURITY_NUMBER
+BLOCK, EMAIL + PHONE ANONYMIZE; three DENY topics covering `config.GUARDRAIL_BLOCKED_TOPICS` with
+`tierConfig={'tierName': 'STANDARD'}` and top-level `crossRegionConfig={'guardrailProfileIdentifier':
+'us.guardrail.v1:0'}`; "pricing negotiations" defined as haggling / changing an advertised price and
+explicitly excluding arithmetic on a stated price and discount (the Classic tier blocked the math
+scenario); managed PROFANITY list; blocked input/output messages. Then `create_guardrail_version()` and
+return `(id, numbered_version)`.
 
-### Task 3: guardrail and AgentCore Runtime (lines 623-742)
+`deploy_to_agentcore_runtime()`: pre-written code stages `src/*.py` + `config.py` + `pyproject.toml` into
+`build/runtime/`. Student part: build `runtime_env` (AWS_REGION, PROJECT_NAME, RETURNS_KB_ID,
+SHIPPING_KB_ID, WARRANTY_KB_ID, AGENT_LOG_GROUP, GUARDRAIL_ID, GUARDRAIL_VERSION) ->
+`agentcore_cli.configure_runtime(env_vars=..., network_mode='PUBLIC', protocol='HTTP',
+execution_role_arn=config.AGENTCORE_ROLE_ARN)` -> `agentcore_cli.deploy()` (runs `agentcore deploy -y`,
+CDK stack `AgentCore-udacity-default`) -> `agentcore_cli.deployed_runtime_arn()`. Pre-written code then
+waits for READY. The same `agent_orchestrator.py` is the runtime's HTTP entry point (`serve` mode); the
+guardrail is attached by `_apply_guardrail()` reading the two env vars. **No direct
+`create_agent_runtime()` call.**
 
-`create_guardrail()` (TODO at 645) via `bedrock.create_guardrail()`:
-
-- Content filters: SEXUAL, VIOLENCE, HATE at HIGH; INSULTS, MISCONDUCT at MEDIUM
-- PII: CREDIT_DEBIT_CARD_NUMBER and US_SOCIAL_SECURITY_NUMBER -> BLOCK; EMAIL and PHONE -> ANONYMIZE
-- Denied topics: `config.GUARDRAIL_BLOCKED_TOPICS` (competitor products, pricing negotiations, legal threats)
-- Word policy: managed PROFANITY list
-- `blockedInputMessaging` and `blockedOutputsMessaging`
-- Then `create_guardrail_version()` to promote DRAFT to a numbered version; return `(id, version)`
-
-`deploy_to_agentcore_runtime()` (TODO at 727) via `agentcore_control.create_agent_runtime()`:
-`agentRuntimeName`, `description`, `roleArn=config.AGENTCORE_ROLE_ARN`, `networkConfiguration` PUBLIC,
-`protocolConfiguration` MCP, `agentRuntimeArtifact` pointing at the S3 zip the pre-written code uploads
-(`config.POLICY_BUCKET`, `agentcore-artifacts/<runtime_name>/deployment.zip`, runtime PYTHON_3_12),
-`environmentVariables` (AWS_REGION, PROJECT_NAME, KB IDs, AGENT_LOG_GROUP). `guardrailConfiguration`
-is injected by a pre-written `before-call` event hook. Return the runtime ARN.
-
-| Test | Points | Assertion |
+| Test | Pts | Assertion |
 | --- | --- | --- |
-| 3.1 | 10 | `create_guardrail()` returns a non-empty id |
-| 3.2 | 5 | `get_guardrail` response has `contentPolicy`, `sensitiveInformationPolicy`, `topicPolicy` |
-| 3.3 | 5 | `AGENTCORE_RUNTIME_ARN` is set and looks like an ARN |
+| 3.1 | 5 | guardrail named `config.GUARDRAIL_NAME` exists |
+| 3.2 | 5 | `get_guardrail` shows the exact strengths, PII actions, 3 DENY topics (name+definition contain `competitor`, `pricing`, `legal`), PROFANITY list |
+| 3.3 | 3 | `GUARDRAIL_VERSION` is numeric, not DRAFT |
+| 3.4 | 7 | runtime READY, `networkMode PUBLIC`, `serverProtocol HTTP`, all 8 env vars present, `GUARDRAIL_ID` matches `.env` |
 
-After `python src/agent_orchestrator.py deploy`, copy the printed ARN, guardrail id and version into `.env`.
+### Task 4: memory (15 pts)
 
-### Task 4: memory (lines 745-772)
+`configure_memory()`: `agentcore_control.create_memory(name=config.MEMORY_NAME, description=...,
+eventExpiryDuration=7, memoryStrategies=[{'summaryMemoryStrategy': {'name': 'SessionSummary',
+'namespaces': ['/summaries/{actorId}/{sessionId}']}}], clientToken=uuid4)`. Pre-written code polls
+`get_memory` until ACTIVE (5-minute deadline) and returns the ARN.
 
-`configure_memory(runtime_arn)` (TODO at 761) via `agentcore_control.create_memory()`: `name`,
-`description`, `eventExpiryDuration` 7 days, `memoryStrategies` with a `summaryMemoryStrategy`, `clientToken`.
-Return the memory ARN.
-
-| Test | Points | Assertion |
+| Test | Pts | Assertion |
 | --- | --- | --- |
-| 4.1 | 15 | `get_agent_runtime(...)['memoryConfiguration']['enabledMemoryTypes']` contains `SESSION_SUMMARY` |
+| 4.1 | 5+5+5 | memory whose id starts with `config.MEMORY_NAME` is ACTIVE, has a `SUMMARIZATION` strategy, `eventExpiryDuration == 7` |
 
-### Task 5: Knowledge Bases (console only, no code)
+### Task 5: Knowledge Bases (console, 5 pts)
 
-Three KBs, identical except for the S3 prefix:
+Three KBs, same data bucket and same S3 Vectors bucket, differing only in prefix and index. Values come
+from `python config.py`.
 
 | Setting | Returns | Shipping | Warranty |
 | --- | --- | --- | --- |
-| Source bucket | `udacity-agentcore-policy-docs-<account>` | same | same |
-| Prefix | `policies/returns/` | `policies/shipping/` | `policies/warranty/` |
+| Data bucket / prefix | Policy Bucket, `policies/returns/` | `policies/shipping/` | `policies/warranty/` |
 | Embedding model | `amazon.titan-embed-text-v2:0` | same | same |
-| Vector store | S3 Vectors in `udacity-agentcore-vectors-<account>` | same | same |
+| Vector store | S3 Vectors -> *use existing vector bucket* (Vector Bucket from config) | same | same |
+| Vector index (stack-created) | `returns-policy-index` | `shipping-policy-index` | `warranty-policy-index` |
 | `.env` key | `RETURNS_KB_ID` | `SHIPPING_KB_ID` | `WARRANTY_KB_ID` |
 
-Documents come from `infrastructure/seed_data.py`: per-prefix policy text plus `customer_tiers.txt`
-copied into all three prefixes so each retriever can apply tier rules. Sync each data source after creation.
+Self-managed KB, not Managed; do **not** "Quick create a new vector store". Sync each data source after
+creation. Editing `.env` does not update a deployed runtime; re-run `deploy` afterwards.
 
-| Test | Points | Assertion |
+| Test | Pts | Assertion |
 | --- | --- | --- |
-| 5.x | 0 each | Each KB id is set and `retrieve()` returns results |
+| 5.1-5.3 | 0 | each KB id set and retrievable |
+| 5.4 | 5 | `search_all_policies()` returns non-empty results from all three KBs |
 
-### Task 6: observability (lines 775-800)
+### Task 6: observability (20 pts)
 
-`configure_observability(runtime_arn)` (TODO at 783) via
-`agentcore_control.put_agent_runtime_logging_configuration()` inside `try/except`:
-`cloudWatchConfig` (`logGroupName=config.AGENT_LOG_GROUP`, `logLevel` INFO, `enabled` True) and
-`xRayConfig` (`enabled` True, `samplingRate` 1.0). Print the log group and sampling rate on success;
-print `[Note] Logging config skipped (SDK version mismatch): <e>` on failure.
+`configure_observability()`: build `logging_configuration = {'cloudWatchConfig': {'logGroupName':
+config.AGENT_LOG_GROUP, 'logLevel': 'INFO', 'enabled': True}, 'xRayConfig': {'enabled': True,
+'samplingRate': 1.0}}` and pass it to the pre-written `apply_observability_config(runtime_arn,
+logging_configuration)` inside `try/except`. That helper enables CloudWatch Transaction Search at the
+sampling percentage, creates the log group, and stores `AGENT_LOG_GROUP`, `AGENT_LOG_LEVEL`,
+`AGENT_LOG_TO_CLOUDWATCH`, `AGENT_TRACING_ENABLED`, `AGENT_TRACE_SAMPLING_RATE` as runtime env vars
+(applied by a second `agentcore deploy -y` in pipeline step 5).
 
-| Test | Points | Assertion |
+| Test | Pts | Assertion |
 | --- | --- | --- |
-| 6.1 | 10 | `get_agent_runtime_logging_configuration(...)` reports `cloudWatchConfig.enabled` |
-| 6.2 | 10 | same call reports `xRayConfig.enabled` |
+| 6.1 | 10 | runtime env `AGENT_LOG_GROUP` == config, `AGENT_LOG_LEVEL` INFO, `AGENT_LOG_TO_CLOUDWATCH` true; log group exists |
+| 6.2 | 10 | runtime env `AGENT_TRACING_ENABLED` true, `AGENT_TRACE_SAMPLING_RATE` 1.0; X-Ray `get_trace_segment_destination` == CloudWatchLogs; indexing rule at 100% |
+| 6.3 | 0 | informational: recent traces present |
 
 ### Task 7: end-to-end submission
 
-1. `python src/agent_orchestrator.py deploy` (6-step pipeline: build graph, guardrail, runtime, memory,
-   observability, Gateway).
-2. `python src/agent_orchestrator.py test` runs the three hardcoded scenarios.
-3. AWS Console -> X-Ray -> Service map; screenshot the Orchestrator -> Worker call chain. Save under `docs/`.
+`python src/agent_orchestrator.py deploy` (6 steps: graph, guardrail, CLI deploy, memory, observability +
+second deploy, optional Gateway) -> `python tests/test_agent.py all` screenshot (120) -> `python
+src/agent_orchestrator.py test` (prints a trace id per scenario) -> CloudWatch -> X-Ray traces -> Service
+map, "Last 5 minutes", screenshot of `NovaMart-Orchestrator` -> workers chain.
 
-## 5. What the automated grader actually checks (verified)
+### Task 8: clean up (after submission)
 
-`agent_orchestrator.py` lines 93-150 register a "compatibility patch" on every `bedrock-agentcore` client:
+`python infrastructure/cleanup.py` (dry run) then `--yes`. Deletes KBs + their data sources and console
+roles, the `AgentCore-udacity-default` stack (runtime + memory), the guardrail, policy bucket contents,
+the foundation stack (tables, buckets, S3 Vectors bucket and indexes, role, log group), runtime log
+groups. Run twice; `--disable-transaction-search` to switch Transaction Search back off.
 
-- `get_agent_runtime` always returns `memoryConfiguration.enabledMemoryTypes = ['SESSION_SUMMARY']`.
-- `get_agent_runtime_logging_configuration` always returns CloudWatch and X-Ray enabled.
-- `put_agent_runtime_logging_configuration` always returns HTTP 200 without calling AWS.
+## 5. Grading notes (verified against upstream tests)
 
-Consequence: tests 4.1, 6.1 and 6.2 (35 points) pass whenever `AGENTCORE_RUNTIME_ARN` is set, regardless
-of whether `configure_memory` or `configure_observability` did anything. The code must still be written
-correctly because `deploy` calls them for real and the X-Ray screenshot depends on tracing actually being on.
-Do not rely on the test as proof that memory or tracing work.
+Every Task 3-6 check reads real state from AWS: `get_guardrail`, `get_agent_runtime` (status, network,
+protocol, env vars), `list_memories`/`get_memory`, `retrieve` per KB, `describe_log_groups`,
+`xray.get_trace_segment_destination` / `get_indexing_rules`. The old revision's compatibility patch that
+faked Task 4/6 responses is gone. Consequence: Tasks 3, 4 and 6 (55 pts) cannot pass until the runtime is
+deployed with the CLI and all three KB IDs are set, which is why the README says deploy only after Tasks
+2-6 and Task 5 are complete.
 
-Tests that hit real AWS: 3.1 (creates a guardrail), 3.2 (`get_guardrail`), 5.x (`retrieve` against each KB).
+## 6. Infrastructure (`infrastructure/starter_stack.yaml`, stack `udacity-agentcore`, us-east-1)
 
-## 6. Infrastructure (pre-deployed in the Udacity workspace, `infrastructure/starter_stack.yaml`)
+Deploy with `--capabilities CAPABILITY_NAMED_IAM`; stack name is hardcoded in `seed_data.py` and the
+`config.py` export prefix. Then `python infrastructure/seed_data.py` (deterministic order ids, so
+`ORD-27176` for CUST-001 exists).
 
-Stack name `udacity-agentcore`, parameter `ProjectName=udacity-agentcore`. `config.py` reads every
-resource name from the stack's CloudFormation exports; there is no `.env` fallback for these.
-
-| Resource | Name | Notes |
+| Resource | Name / export | Notes |
 | --- | --- | --- |
-| DynamoDB | `udacity-agentcore-orders` | seeded with ~random orders per customer, `return_eligible` precomputed on a 30-day window |
-| DynamoDB | `udacity-agentcore-customers` | CUST-001 Premium, CUST-002 Standard, CUST-003 Premium, CUST-004 Standard |
-| DynamoDB | `udacity-agentcore-workflow-state` | PK `session_id`, TTL on `ttl` |
-| S3 | `udacity-agentcore-policy-docs-<account>` | KB source docs under `policies/`; also receives the runtime artifact zip |
-| S3 | `udacity-agentcore-vectors-<account>` | S3 Vectors store for the three KBs |
-| IAM | `udacity-agentcore-agentcore-role` | AgentCore execution role |
-| CloudWatch Logs | `/aws/bedrock/agentcore/udacity-agentcore` | target of `configure_observability` |
+| DynamoDB | `udacity-agentcore-orders` (PK `customer_id`, SK `order_id`), `-customers`, `-workflow-state` | on-demand |
+| S3 | `udacity-agentcore-policy-docs-<acct>-<uuid>` (`-PolicyBucket`) | KB source docs under `policies/` |
+| **S3 Vectors** | `AWS::S3Vectors::VectorBucket` `udacity-agentcore-vectors-<acct>-<uuid>` (`-VectorBucket`, `-VectorBucketArn`) + three `AWS::S3Vectors::Index` (`-ReturnsVectorIndex` etc.; 1024-dim float32, cosine, `AMAZON_BEDROCK_TEXT` non-filterable) | selected in the KB wizard |
+| IAM | `udacity-agentcore-agentcore-role` (`-AgentCoreRoleArn`) | trusts bedrock + bedrock-agentcore; includes `cloudformation:ListExports/DescribeStacks`, `sts:GetCallerIdentity` (runtime imports `config.py`), `bedrock:GetGuardrail`, X-Ray, AgentCore Memory event APIs |
+| CloudWatch Logs | `/aws/bedrock/agentcore/udacity-agentcore` (`-AgentLogGroup`), 14 days | |
 
-Resources the student creates (and must tear down): one Bedrock Guardrail (`udacity-agentcore-guardrail`),
-one AgentCore Runtime (`udacity_agentcore_runtime`), one AgentCore Memory (`udacity_agentcore_memory`),
-three Knowledge Bases plus their S3 Vectors indexes. The KBs are the standing-cost item and are not
-CloudFormation-managed. Track them in `.kiro/context.md` section 5 as they are created.
+Student-created, outside the stack: guardrail `udacity-agentcore-guardrail` (+ version), CDK stacks
+`CDKToolkit` and `AgentCore-udacity-default` (runtime), AgentCore Memory `config.MEMORY_NAME`, three KBs
+with console-created service roles, CloudWatch Transaction Search (account-level setting). The KBs and
+Transaction Search are the standing-cost items. Track in `.kiro/context.md` section 5.
 
-## 7. Out of scope / not graded
+## 7. Prerequisites
 
-- **Step 6 of the deploy pipeline (AgentCore Gateway)** is pre-written scaffolding and skipped unless
-  `ORDERS_FUNCTION`, `POLICY_FUNCTION`, `CUSTOMERS_FUNCTION` Lambdas exist. No task or test covers it.
-- **Files never to modify:** `config.py`, `tests/test_agent.py`, `infrastructure/*`, `src/agent_utils.py`,
-  `src/bedrock_kb_retrieval.py`, `src/demo.py`, and the pre-written sections of `agent_orchestrator.py`
-  (clients, compatibility patch, WorkflowState helpers, Gateway, `invoke_agent`, `deploy_all`, CLI).
+Python 3.12 (runtime match); Node.js 20+; `npm install -g @aws/agentcore@0.30.0` (uninstall the Python
+`bedrock-agentcore-starter-toolkit` if present, same command name); `uv` (the CLI downloads arm64 wheels
+with it); IAM for Bedrock, AgentCore, DynamoDB, S3, S3 Vectors, CloudFormation, CloudWatch, X-Ray, plus
+`cloudformation:*`, `iam:PassRole` and CDK bootstrap roles.
 
-## 8. Starter-kit housekeeping noted on arrival
+## 8. Out of scope / not graded
 
-- The starter shipped its ignore rules as `gitignore.dms` (not `.gitignore`). Its Python/`.env`/
-  `payload.json`/`response.json` entries need merging into the repo `.gitignore`, then the `.dms` removed.
-- The starter README replaced the initial one; its content is the authoritative task description and is
-  what section 4 above was built from.
-- `env.example` is the template; the README refers to it as `.env.example`.
+- Deploy step 6 (AgentCore Gateway): optional extension, skipped unless `ORDERS_FUNCTION` /
+  `POLICY_FUNCTION` / `CUSTOMERS_FUNCTION` Lambdas exist; no points.
+- Never modify: `config.py`, `tests/test_agent.py`, `infrastructure/*`, `src/agent_utils.py`,
+  `src/agent_observability.py`, `src/agentcore_cli.py`, `src/bedrock_kb_retrieval.py`, `src/demo.py`,
+  `agentcore/`, and the pre-written sections of `agent_orchestrator.py`.

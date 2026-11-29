@@ -32,7 +32,19 @@ venv/
 *.egg-info/
 .eggs/
 .env.*
-!env.example
+!.env.example
 .claude/
 payload.json
 response.json
+
+# Upstream starter (2026-11-29 revision): AgentCore CLI build and CDK artifacts
+!.env.example
+build/
+agentcore/*.zip
+agentcore/.cache/
+agentcore/.cli/
+agentcore/.env.local
+agentcore/agentcore_runtime/
+agentcore/cdk/cdk.out/
+agentcore/cdk/dist/
+agentcore/cdk/node_modules/
