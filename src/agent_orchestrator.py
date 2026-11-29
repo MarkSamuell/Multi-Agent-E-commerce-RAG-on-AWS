@@ -49,6 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # Strands Agents SDK - see: https://github.com/strands-agents/sdk-python
 from strands import Agent, tool
 from strands.models import BedrockModel
+from strands.hooks import BeforeInvocationEvent
 from boto3.dynamodb.conditions import Key
 
 import config
@@ -942,6 +943,46 @@ Hard constraints:
 - Do not invent order ids, customer ids or session ids. If the customer did not give an order id, the Inventory Agent will list their orders.
 """
 
+    def _ensure_session(session_id: str, customer_id: str) -> str:
+        """
+        Create the WorkflowState record if it does not exist; otherwise resume.
+        Idempotent, so it can run from the hook and from the tool.
+        """
+        try:
+            _create_workflow_state(session_id, customer_id)
+            return f"Session {session_id} initialized for customer {customer_id} (version 0)."
+        except dynamodb.meta.client.exceptions.ConditionalCheckFailedException:
+            # Multi-turn chat reuses one session_id; resume rather than fail.
+            state = _read_workflow_state(session_id) or {}
+            return (f"Session {session_id} already exists for customer "
+                    f"{state.get('customer_id', customer_id)}; resuming at "
+                    f"version {state.get('version', '?')}.")
+
+    _ID_PATTERN = re.compile(
+        r"\[Session ID:\s*(?P<session>[^\]]+)\]\s*\[Customer ID:\s*(?P<customer>[^\]]+)\]"
+    )
+
+    class _SessionGuard:
+        """
+        Strands hook: before the orchestrator's first model turn, parse the
+        ids from the incoming message and make sure the WorkflowState exists.
+        Enforces routing rule 1 in code; the initialize_session tool remains
+        as the model-visible confirmation step.
+        """
+        def register_hooks(self, registry, **kwargs) -> None:
+            registry.add_callback(BeforeInvocationEvent, self._on_invocation)
+
+        def _on_invocation(self, event) -> None:
+            for message in event.messages or []:
+                if message.get('role') != 'user':
+                    continue
+                for block in message.get('content', []):
+                    match = _ID_PATTERN.search(block.get('text', '') or '')
+                    if match:
+                        _ensure_session(match.group('session').strip(),
+                                        match.group('customer').strip())
+                        return
+
     def _route(column: str, agent: Agent, worker_prompt: str,
                session_id: str, extra_updates: Optional[dict] = None) -> str:
         """
@@ -1084,19 +1125,12 @@ Hard constraints:
         Returns:
             Confirmation that the session was initialized
         """
-        try:
-            _create_workflow_state(session_id, customer_id)
-            return f"Session {session_id} initialized for customer {customer_id} (version 0)."
-        except dynamodb.meta.client.exceptions.ConditionalCheckFailedException:
-            # Multi-turn chat reuses one session_id; resume rather than fail.
-            state = _read_workflow_state(session_id) or {}
-            return (f"Session {session_id} already exists for customer "
-                    f"{state.get('customer_id', customer_id)}; resuming at "
-                    f"version {state.get('version', '?')}.")
+        return _ensure_session(session_id, customer_id)
 
     return Agent(
         model=model,
         system_prompt=system_prompt,
+        hooks=[_SessionGuard()],
         tools=[
             initialize_session,
             route_to_inventory_agent,
