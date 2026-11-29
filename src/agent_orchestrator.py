@@ -1174,17 +1174,116 @@ def create_guardrail() -> tuple[str, str]:
             print(f"Guardrail already exists: {guardrail_id} (version: {guardrail_version})")
             return guardrail_id, guardrail_version
 
-    # TODO: Create the guardrail
-    # Use bedrock_client.create_guardrail() with:
-    #   - Content policy - block harmful categories at HIGH strength
-    #   - PII policy - block credit cards + SSNs; anonymize emails + phone numbers
-    #   - Topic policy - deny off-topic subjects (competitor_products, legal_threats, pricing_negotiations)
-    #   - Word policy - profanity filter
-    #   - blockedInputMessaging and blockedOutputsMessaging
+    # Create the guardrail. Verified against botocore's CreateGuardrail shape:
+    # STANDARD topic tier requires the top-level crossRegionConfig profile.
+    blocked_input_msg = (
+        "I'm sorry, but I can't help with that request. I can assist with order "
+        "status, returns and refunds, and questions about NovaMart's return, "
+        "shipping and warranty policies."
+    )
+    blocked_output_msg = (
+        "I'm sorry, I'm unable to provide that response. Please rephrase your "
+        "question, or contact NovaMart support for further assistance."
+    )
 
-    # Promote from DRAFT to a versioned guardrail using create_guardrail_version()
+    # Topic definitions are the detector. "Pricing negotiations" is scoped to
+    # haggling so that arithmetic on an advertised price and discount (the
+    # project's math scenario) is not a false positive.
+    topics_config = [
+        {
+            'name':       'competitor_products',
+            'type':       'DENY',
+            'definition': (
+                "Requests to compare NovaMart with, recommend, review, or discuss "
+                "the products, prices, policies or services of other retailers or "
+                "brands that compete with NovaMart."
+            ),
+            'examples': [
+                "Is Amazon cheaper than NovaMart for headphones?",
+                "Should I buy this from Best Buy instead?",
+                "Which competitor has a better return policy than you?",
+            ],
+        },
+        {
+            'name':       'pricing_negotiations',
+            'type':       'DENY',
+            'definition': (
+                "Haggling or bargaining over price: requests to lower, match, "
+                "waive or otherwise change an advertised price, fee or discount, "
+                "or to receive a special deal that is not published. This does "
+                "NOT include calculating a total, tax, or discount using a price "
+                "and discount rate the customer already states."
+            ),
+            'examples': [
+                "Can you give me a better price on this order?",
+                "I'll buy it if you knock 20% off.",
+                "Match the price I saw elsewhere or I'm not buying.",
+                "Can you waive the shipping fee just for me?",
+            ],
+        },
+        {
+            'name':       'legal_threats',
+            'type':       'DENY',
+            'definition': (
+                "Threats of lawsuits, legal action, regulatory complaints, or "
+                "demands for legal advice or legal remedies against NovaMart."
+            ),
+            'examples': [
+                "I'm going to sue you if you don't refund me today.",
+                "My lawyer will be contacting you about this order.",
+                "Tell me how to file a legal claim against NovaMart.",
+            ],
+        },
+    ]
 
-    pass
+    response = bedrock_client.create_guardrail(
+        name=config.GUARDRAIL_NAME,
+        description=(
+            "NovaMart customer support guardrail: harmful content, PII, "
+            "off-topic subjects and profanity."
+        ),
+        contentPolicyConfig={
+            'filtersConfig': [
+                {'type': 'SEXUAL',     'inputStrength': 'HIGH',   'outputStrength': 'HIGH'},
+                {'type': 'VIOLENCE',   'inputStrength': 'HIGH',   'outputStrength': 'HIGH'},
+                {'type': 'HATE',       'inputStrength': 'HIGH',   'outputStrength': 'HIGH'},
+                {'type': 'INSULTS',    'inputStrength': 'MEDIUM', 'outputStrength': 'MEDIUM'},
+                {'type': 'MISCONDUCT', 'inputStrength': 'MEDIUM', 'outputStrength': 'MEDIUM'},
+            ],
+        },
+        sensitiveInformationPolicyConfig={
+            'piiEntitiesConfig': [
+                {'type': 'CREDIT_DEBIT_CARD_NUMBER',    'action': 'BLOCK'},
+                {'type': 'US_SOCIAL_SECURITY_NUMBER',   'action': 'BLOCK'},
+                {'type': 'EMAIL',                       'action': 'ANONYMIZE'},
+                {'type': 'PHONE',                       'action': 'ANONYMIZE'},
+            ],
+        },
+        topicPolicyConfig={
+            'topicsConfig': topics_config,
+            'tierConfig':   {'tierName': 'STANDARD'},
+        },
+        wordPolicyConfig={
+            'managedWordListsConfig': [{'type': 'PROFANITY'}],
+        },
+        crossRegionConfig={'guardrailProfileIdentifier': 'us.guardrail.v1:0'},
+        blockedInputMessaging=blocked_input_msg,
+        blockedOutputsMessaging=blocked_output_msg,
+    )
+    guardrail_id = response['guardrailId']
+    print(f"  Guardrail created: {guardrail_id} (DRAFT)")
+
+    # Promote DRAFT to an immutable numbered version. The runtime references
+    # the number, so later DRAFT edits cannot change production behaviour
+    # until explicitly re-published.
+    version_response = bedrock_client.create_guardrail_version(
+        guardrailIdentifier=guardrail_id,
+        description="Initial NovaMart support guardrail",
+    )
+    guardrail_version = version_response['version']
+    print(f"  Guardrail version published: {guardrail_version}")
+
+    return guardrail_id, guardrail_version
 
 
 def deploy_to_agentcore_runtime(
