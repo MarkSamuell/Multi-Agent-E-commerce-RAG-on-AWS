@@ -561,34 +561,63 @@ def build_policy_agent() -> Agent:
     the combined results into a complete, grounded policy answer.
     """
 
-    # TODO: Build ReturnsPolicyRetrieverAgent
+    # Retrievers run at temperature 0.0: their job is to fetch and relay
+    # passages, not to interpret them. All three share one model config.
+    retriever_model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.0,
+    )
+
+    def _retriever_prompt(domain: str) -> str:
+        return f"""You are the {domain} Policy Retriever for NovaMart.
+
+You have exactly one tool, which searches the {domain} Policy knowledge base.
+For every request: call the tool once with the user's question as the query, then return the retrieved passages.
+
+Rules:
+- Return the passages as they were retrieved, keeping the passage numbers, scores and sources.
+- Do not summarise, interpret, or answer the question yourself. Another agent does that.
+- If the tool reports that no documents were found, reply exactly: "No {domain.lower()} policy passages found."
+- If the tool reports a retrieval error, relay the error text verbatim.
+"""
+
     @tool
     def retrieve_returns_policy(query: str) -> str:
         """Retrieve relevant passages from the Returns Policy knowledge base."""
-        pass
+        results = retrieve_from_knowledge_base(config.RETURNS_KB_ID, query)
+        return format_kb_results(results)
 
-    # Create the ReturnsPolicyRetrieverAgent with the tool above
-    pass
+    returns_retriever = Agent(
+        model=retriever_model,
+        system_prompt=_retriever_prompt('Returns'),
+        tools=[retrieve_returns_policy],
+    )
 
-    # TODO: Build ShippingPolicyRetrieverAgent
     @tool
     def retrieve_shipping_policy(query: str) -> str:
         """Retrieve relevant passages from the Shipping Policy knowledge base."""
-        pass
+        results = retrieve_from_knowledge_base(config.SHIPPING_KB_ID, query)
+        return format_kb_results(results)
 
-    # Create the ShippingPolicyRetrieverAgent with the tool above
-    pass
+    shipping_retriever = Agent(
+        model=retriever_model,
+        system_prompt=_retriever_prompt('Shipping'),
+        tools=[retrieve_shipping_policy],
+    )
 
-    # TODO: Build WarrantyPolicyRetrieverAgent
     @tool
     def retrieve_warranty_policy(query: str) -> str:
         """Retrieve relevant passages from the Warranty Policy knowledge base."""
-        pass
+        results = retrieve_from_knowledge_base(config.WARRANTY_KB_ID, query)
+        return format_kb_results(results)
 
-    # Create the WarrantyPolicyRetrieverAgent with the tool above
-    pass
+    warranty_retriever = Agent(
+        model=retriever_model,
+        system_prompt=_retriever_prompt('Warranty'),
+        tools=[retrieve_warranty_policy],
+    )
 
-    # TODO: Implement search_all_policies - parallel RAG retrieval tool
     @tool
     def search_all_policies(query: str) -> str:
         """
@@ -603,8 +632,11 @@ def build_policy_agent() -> Agent:
         Returns:
             Combined policy passages from all three knowledge bases
         """
-        # Build a dict mapping domain names to their retriever agents
-        # e.g. {'Returns': returns_retriever, 'Shipping': shipping_retriever, ...}
+        retrievers = {
+            'Returns':  returns_retriever,
+            'Shipping': shipping_retriever,
+            'Warranty': warranty_retriever,
+        }
 
         # ── Trace: show parallel KB dispatch to learners ──────────────────
         trace.kb_start({
@@ -613,7 +645,6 @@ def build_policy_agent() -> Agent:
             'Warranty': config.WARRANTY_KB_ID,
         })
 
-        # Define a helper to run one retriever sub-agent
         def _run_retriever(domain: str, agent, query: str) -> tuple:
             """
             Run one retriever sub-agent and return (domain, result_text).
@@ -627,27 +658,63 @@ def build_policy_agent() -> Agent:
             Results are returned as values and printed cleanly and
             sequentially by trace.kb_result() after all futures join.
             """
-            pass
+            try:
+                return domain, str(agent(query)).strip()
+            except Exception as exc:
+                # One failing KB must not take the other two down with it.
+                return domain, f"[{domain} retriever failed: {exc}]"
 
-        # Use ThreadPoolExecutor to run all three retrievers in parallel
-        # Collect results into a dict: {'Returns': '...', 'Shipping': '...', ...}
+        results: dict[str, str] = {}
+        with ThreadPoolExecutor(max_workers=len(retrievers)) as executor:
+            futures = {
+                executor.submit(_run_retriever, domain, agent, query): domain
+                for domain, agent in retrievers.items()
+            }
+            for future in as_completed(futures):
+                domain, text = future.result()
+                results[domain] = text
 
         # ── Trace: all KBs responded - print each result sequentially ─────
-        # trace.kb_done(len(retrievers))
-        # for domain in ['Returns', 'Shipping', 'Warranty']:
-        #     trace.kb_result(domain, results.get(domain, '[No results]'))
+        trace.kb_done(len(retrievers))
+        for domain in ['Returns', 'Shipping', 'Warranty']:
+            trace.kb_result(domain, results.get(domain, '[No results]'))
 
-        # Combine results from all three domains and return
-        pass
+        # Fixed domain order so the coordinator sees a stable layout
+        # regardless of which thread finished first.
+        sections = [
+            f"=== {domain} Policy KB ===\n{results.get(domain, '[No results]')}"
+            for domain in ['Returns', 'Shipping', 'Warranty']
+        ]
+        return "\n\n".join(sections)
 
-    # TODO: Create a BedrockModel for the PolicyAgent coordinator
-    pass
+    coordinator_model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.2,
+    )
 
-    # TODO: System prompt for PolicyAgent coordinator
-    pass
+    coordinator_prompt = """You are the Policy Agent for NovaMart customer support.
 
-    # TODO: Instantiate and return the PolicyAgent coordinator
-    pass
+You answer questions about NovaMart's policies using retrieved policy documents, never from memory.
+
+How to work:
+1. Always call search_all_policies first, passing the customer's question as the query. It searches the Returns, Shipping and Warranty knowledge bases in parallel and returns passages from each.
+2. Read all three sections. Use the passages that actually address the question; ignore sections that are irrelevant to it.
+3. Synthesize a grounded answer: state the rule, the numbers (days, rates, durations) and any tier differences exactly as the passages give them, and name which policy (Returns, Shipping or Warranty) each fact comes from.
+4. Customer-tier information appears in all three knowledge bases. State it once, not three times.
+
+Rules:
+- If no section contains relevant passages, say that the policy documents do not cover this question. Do not guess or fill gaps with general knowledge.
+- If a section reports a retrieval error, mention that this knowledge base was unavailable and answer from the others.
+- You only know policy text. You have no access to customer accounts or orders; if asked about a specific customer or order, say that is outside your scope.
+- Reply as a concise, factual summary for other agents, not as customer-facing prose.
+"""
+
+    return Agent(
+        model=coordinator_model,
+        system_prompt=coordinator_prompt,
+        tools=[search_all_policies],
+    )
 
 
 # ───────────────────────────────────────────────────────
