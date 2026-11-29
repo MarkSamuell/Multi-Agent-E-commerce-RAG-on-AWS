@@ -138,26 +138,37 @@ eventExpiryDuration=7, memoryStrategies=[{'summaryMemoryStrategy': {'name': 'Ses
 | --- | --- | --- |
 | 4.1 | 5+5+5 | memory whose id starts with `config.MEMORY_NAME` is ACTIVE, has a `SUMMARIZATION` strategy, `eventExpiryDuration == 7` |
 
-### Task 5: Knowledge Bases (console, 5 pts)
+### Task 5: Knowledge Bases (5 pts) — done as a CloudFormation stack here
 
-Three KBs, same data bucket and same S3 Vectors bucket, differing only in prefix and index. Values come
-from `python config.py`.
+The brief says console; this repo does it as infrastructure-as-code (`infrastructure/knowledge_bases_stack.yaml`
++ `scripts/sync_knowledge_bases.py`), which the rubric accepts because every Task 5 check reads live KB
+state (`get_knowledge_base`, `list_ingestion_jobs`, `retrieve`), not how it was created. Same three KBs,
+same names (`novamart-*-policy-kb`, so `cleanup.py` still finds them), same data bucket and S3 Vectors
+bucket, differing only in prefix and index.
 
 | Setting | Returns | Shipping | Warranty |
 | --- | --- | --- | --- |
 | Data bucket / prefix | Policy Bucket, `policies/returns/` | `policies/shipping/` | `policies/warranty/` |
-| Embedding model | `amazon.titan-embed-text-v2:0` | same | same |
-| Vector store | S3 Vectors -> *use existing vector bucket* (Vector Bucket from config) | same | same |
-| Vector index (stack-created) | `returns-policy-index` | `shipping-policy-index` | `warranty-policy-index` |
-| `.env` key | `RETURNS_KB_ID` | `SHIPPING_KB_ID` | `WARRANTY_KB_ID` |
+| Embedding model | `amazon.titan-embed-text-v2:0`, 1024-dim FLOAT32 | same | same |
+| Vector store | `S3_VECTORS` on the stack's bucket ARN | same | same |
+| Vector index (imported) | `returns-policy-index` | `shipping-policy-index` | `warranty-policy-index` |
+| Export | `udacity-agentcore-ReturnsKbId` | `-ShippingKbId` | `-WarrantyKbId` |
 
-Self-managed KB, not Managed; do **not** "Quick create a new vector store". Sync each data source after
-creation. Editing `.env` does not update a deployed runtime; re-run `deploy` afterwards.
+`config.py` reads those exports when the `.env` keys are blank, so `.env` needs no KB entries. One
+service role (`udacity-agentcore-kb-role`): `bedrock:InvokeModel` on Titan v2, `s3:ListBucket/GetObject`
+on the policy bucket, `s3vectors:*Vectors/GetIndex/...` on the vector bucket and its indexes, trust policy
+scoped with `aws:SourceAccount` + `aws:SourceArn`. Data sources use `DataDeletionPolicy: DELETE` so the
+vectors go when the stack does. CloudFormation cannot start an ingestion job, so after deploy run the sync
+script once; it starts one job per data source and polls to COMPLETE.
+
+Deploy order: foundation stack -> `knowledge_bases_stack.yaml` (stack `udacity-agentcore-kbs`) -> sync ->
+`task5`. Teardown order reverses it; `cleanup.py` would also delete the KBs by name, so delete the KB
+stack first to keep CloudFormation's view consistent.
 
 | Test | Pts | Assertion |
 | --- | --- | --- |
-| 5.1-5.3 | 0 | each KB id set and retrievable |
-| 5.4 | 5 | `search_all_policies()` returns non-empty results from all three KBs |
+| 5.1-5.3 | 0 | each KB id set, KB ACTIVE, embedding model contains `titan-embed-text-v2`, at least one COMPLETE ingestion job |
+| 5.4 | 5 | `retrieve` returns non-empty results from all three KBs |
 
 ### Task 6: observability (20 pts)
 

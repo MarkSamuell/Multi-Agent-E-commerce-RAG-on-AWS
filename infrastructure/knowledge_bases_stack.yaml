@@ -1,0 +1,274 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  NovaMart capstone - Task 5 as infrastructure-as-code. Three Bedrock Knowledge
+  Bases (returns, shipping, warranty) backed by the S3 Vectors bucket and
+  indexes created by the foundation stack, each with one S3 data source on its
+  policy prefix. Replaces the console wizard so the KBs are reproducible,
+  reviewable and deleted with `delete-stack`.
+
+  Deploy AFTER the foundation stack (udacity-agentcore) - every resource here
+  imports its exports. Then run scripts/sync_knowledge_bases.py once:
+  CloudFormation cannot start an ingestion job, so "Sync" stays a post-deploy
+  step (a Lambda-backed custom resource would be the fully declarative
+  alternative; not worth the extra moving parts for three KBs).
+
+  Outputs export the KB IDs under the names config.py already looks for
+  (${ProjectName}-ReturnsKbId etc.), so .env needs no KB entries.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: udacity-agentcore
+    Description: Must match the foundation stack's ProjectName (export prefix).
+  EmbeddingModelId:
+    Type: String
+    Default: amazon.titan-embed-text-v2:0
+    Description: Must produce 1024-dim float32 vectors to match the stack's indexes.
+  ChunkMaxTokens:
+    Type: Number
+    Default: 300
+    Description: Fixed-size chunking, console default.
+  ChunkOverlapPercentage:
+    Type: Number
+    Default: 20
+
+Resources:
+
+  # ─────────────────────────────────────────────
+  # IAM - service role the Knowledge Bases assume
+  # ─────────────────────────────────────────────
+  # Dedicated role rather than reusing the runtime's AgentCoreExecutionRole:
+  # the KB only needs to embed, read source docs and write/query vectors.
+  KnowledgeBaseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-kb-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock.amazonaws.com
+            Action: sts:AssumeRole
+            # Confused-deputy guard: only this account's knowledge bases.
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:knowledge-base/*
+      Policies:
+        - PolicyName: KnowledgeBaseAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Embedding model
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}
+              # Source documents (policy bucket from the foundation stack)
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub
+                  - arn:${AWS::Partition}:s3:::${Bucket}
+                  - Bucket:
+                      Fn::ImportValue: !Sub ${ProjectName}-PolicyBucket
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub
+                  - arn:${AWS::Partition}:s3:::${Bucket}/policies/*
+                  - Bucket:
+                      Fn::ImportValue: !Sub ${ProjectName}-PolicyBucket
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              # Vector store (S3 Vectors bucket + its indexes from the foundation stack)
+              - Effect: Allow
+                Action:
+                  - s3vectors:GetVectorBucket
+                  - s3vectors:GetIndex
+                  - s3vectors:ListIndexes
+                  - s3vectors:PutVectors
+                  - s3vectors:GetVectors
+                  - s3vectors:QueryVectors
+                  - s3vectors:ListVectors
+                  - s3vectors:DeleteVectors
+                Resource:
+                  - Fn::ImportValue: !Sub ${ProjectName}-VectorBucketArn
+                  - !Sub
+                    - ${VectorBucketArn}/index/*
+                    - VectorBucketArn:
+                        Fn::ImportValue: !Sub ${ProjectName}-VectorBucketArn
+
+  # ─────────────────────────────────────────────
+  # KNOWLEDGE BASES - one per policy domain
+  # ─────────────────────────────────────────────
+  # Embedding dimension and data type must match the indexes the foundation
+  # stack created (1024, float32, cosine); StorageConfiguration is immutable,
+  # so a mismatch means replacing the KB.
+
+  ReturnsKnowledgeBase:
+    Type: AWS::Bedrock::KnowledgeBase
+    Properties:
+      Name: novamart-returns-policy-kb
+      Description: NovaMart returns policy documents (policies/returns/)
+      RoleArn: !GetAtt KnowledgeBaseRole.Arn
+      KnowledgeBaseConfiguration:
+        Type: VECTOR
+        VectorKnowledgeBaseConfiguration:
+          EmbeddingModelArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}
+          EmbeddingModelConfiguration:
+            BedrockEmbeddingModelConfiguration:
+              Dimensions: 1024
+              EmbeddingDataType: FLOAT32
+      StorageConfiguration:
+        Type: S3_VECTORS
+        S3VectorsConfiguration:
+          VectorBucketArn:
+            Fn::ImportValue: !Sub ${ProjectName}-VectorBucketArn
+          IndexName:
+            Fn::ImportValue: !Sub ${ProjectName}-ReturnsVectorIndex
+
+  ShippingKnowledgeBase:
+    Type: AWS::Bedrock::KnowledgeBase
+    Properties:
+      Name: novamart-shipping-policy-kb
+      Description: NovaMart shipping policy documents (policies/shipping/)
+      RoleArn: !GetAtt KnowledgeBaseRole.Arn
+      KnowledgeBaseConfiguration:
+        Type: VECTOR
+        VectorKnowledgeBaseConfiguration:
+          EmbeddingModelArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}
+          EmbeddingModelConfiguration:
+            BedrockEmbeddingModelConfiguration:
+              Dimensions: 1024
+              EmbeddingDataType: FLOAT32
+      StorageConfiguration:
+        Type: S3_VECTORS
+        S3VectorsConfiguration:
+          VectorBucketArn:
+            Fn::ImportValue: !Sub ${ProjectName}-VectorBucketArn
+          IndexName:
+            Fn::ImportValue: !Sub ${ProjectName}-ShippingVectorIndex
+
+  WarrantyKnowledgeBase:
+    Type: AWS::Bedrock::KnowledgeBase
+    Properties:
+      Name: novamart-warranty-policy-kb
+      Description: NovaMart warranty policy documents (policies/warranty/)
+      RoleArn: !GetAtt KnowledgeBaseRole.Arn
+      KnowledgeBaseConfiguration:
+        Type: VECTOR
+        VectorKnowledgeBaseConfiguration:
+          EmbeddingModelArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}
+          EmbeddingModelConfiguration:
+            BedrockEmbeddingModelConfiguration:
+              Dimensions: 1024
+              EmbeddingDataType: FLOAT32
+      StorageConfiguration:
+        Type: S3_VECTORS
+        S3VectorsConfiguration:
+          VectorBucketArn:
+            Fn::ImportValue: !Sub ${ProjectName}-VectorBucketArn
+          IndexName:
+            Fn::ImportValue: !Sub ${ProjectName}-WarrantyVectorIndex
+
+  # ─────────────────────────────────────────────
+  # DATA SOURCES - one S3 prefix per Knowledge Base
+  # ─────────────────────────────────────────────
+  # DataDeletionPolicy DELETE: removing the data source (or the stack) also
+  # removes its vectors from the index, so the shared vector bucket does not
+  # accumulate orphans.
+
+  ReturnsDataSource:
+    Type: AWS::Bedrock::DataSource
+    Properties:
+      Name: returns-policy-docs
+      KnowledgeBaseId: !GetAtt ReturnsKnowledgeBase.KnowledgeBaseId
+      DataDeletionPolicy: DELETE
+      DataSourceConfiguration:
+        Type: S3
+        S3Configuration:
+          BucketArn: !Sub
+            - arn:${AWS::Partition}:s3:::${Bucket}
+            - Bucket:
+                Fn::ImportValue: !Sub ${ProjectName}-PolicyBucket
+          InclusionPrefixes:
+            - policies/returns/
+      VectorIngestionConfiguration:
+        ChunkingConfiguration:
+          ChunkingStrategy: FIXED_SIZE
+          FixedSizeChunkingConfiguration:
+            MaxTokens: !Ref ChunkMaxTokens
+            OverlapPercentage: !Ref ChunkOverlapPercentage
+
+  ShippingDataSource:
+    Type: AWS::Bedrock::DataSource
+    Properties:
+      Name: shipping-policy-docs
+      KnowledgeBaseId: !GetAtt ShippingKnowledgeBase.KnowledgeBaseId
+      DataDeletionPolicy: DELETE
+      DataSourceConfiguration:
+        Type: S3
+        S3Configuration:
+          BucketArn: !Sub
+            - arn:${AWS::Partition}:s3:::${Bucket}
+            - Bucket:
+                Fn::ImportValue: !Sub ${ProjectName}-PolicyBucket
+          InclusionPrefixes:
+            - policies/shipping/
+      VectorIngestionConfiguration:
+        ChunkingConfiguration:
+          ChunkingStrategy: FIXED_SIZE
+          FixedSizeChunkingConfiguration:
+            MaxTokens: !Ref ChunkMaxTokens
+            OverlapPercentage: !Ref ChunkOverlapPercentage
+
+  WarrantyDataSource:
+    Type: AWS::Bedrock::DataSource
+    Properties:
+      Name: warranty-policy-docs
+      KnowledgeBaseId: !GetAtt WarrantyKnowledgeBase.KnowledgeBaseId
+      DataDeletionPolicy: DELETE
+      DataSourceConfiguration:
+        Type: S3
+        S3Configuration:
+          BucketArn: !Sub
+            - arn:${AWS::Partition}:s3:::${Bucket}
+            - Bucket:
+                Fn::ImportValue: !Sub ${ProjectName}-PolicyBucket
+          InclusionPrefixes:
+            - policies/warranty/
+      VectorIngestionConfiguration:
+        ChunkingConfiguration:
+          ChunkingStrategy: FIXED_SIZE
+          FixedSizeChunkingConfiguration:
+            MaxTokens: !Ref ChunkMaxTokens
+            OverlapPercentage: !Ref ChunkOverlapPercentage
+
+# ─────────────────────────────────────────────
+# OUTPUTS - export names match what config.py reads
+# ─────────────────────────────────────────────
+Outputs:
+  ReturnsKbId:
+    Value: !GetAtt ReturnsKnowledgeBase.KnowledgeBaseId
+    Export:
+      Name: !Sub ${ProjectName}-ReturnsKbId
+  ShippingKbId:
+    Value: !GetAtt ShippingKnowledgeBase.KnowledgeBaseId
+    Export:
+      Name: !Sub ${ProjectName}-ShippingKbId
+  WarrantyKbId:
+    Value: !GetAtt WarrantyKnowledgeBase.KnowledgeBaseId
+    Export:
+      Name: !Sub ${ProjectName}-WarrantyKbId
+  ReturnsDataSourceId:
+    Value: !GetAtt ReturnsDataSource.DataSourceId
+  ShippingDataSourceId:
+    Value: !GetAtt ShippingDataSource.DataSourceId
+  WarrantyDataSourceId:
+    Value: !GetAtt WarrantyDataSource.DataSourceId
+  KnowledgeBaseRoleArn:
+    Value: !GetAtt KnowledgeBaseRole.Arn
