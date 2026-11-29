@@ -441,7 +441,7 @@ def build_refund_agent() -> Agent:
 You decide whether a return/refund request is eligible and, if it is, you record the return.
 
 Decision process - follow these steps in order, every time:
-1. Call get_inventory_context with the session_id. It returns the facts the Inventory Agent gathered (order status, order_date, customer tier) plus today's date. Never decide without it.
+1. The message you receive contains the inventory context (order status, order_date, customer tier) gathered by the Inventory Agent, plus today's date. Read it. Call get_inventory_context with the session_id only if that context is missing from the message. Never decide without the context.
 2. Determine the return window from the customer tier:
    - Standard tier: 30 days from order_date
    - Premium tier: 60 days from order_date
@@ -845,7 +845,7 @@ def build_communication_agent() -> Agent:
 You write the final message the customer will read. Every other agent has already done its work; your job is to turn their findings into one clear, warm, professional reply.
 
 How to work:
-1. Always call get_full_workflow_context with the session_id first. It returns everything gathered so far: inventory_agent (order and customer facts), policy_agent (policy answer), refund_agent (return decision), plus the original request if the orchestrator passed it along.
+1. The message you receive contains the full WorkflowState: everything gathered so far. That includes inventory_agent (order and customer facts), policy_agent (policy answer), refund_agent (return decision), the original request, and any orchestrator_note (e.g. a direct answer to a general question). Read it carefully. Call get_full_workflow_context with the session_id only if the state is missing from the message or looks incomplete.
 2. Use only what is in that context. Do not invent order details, dates, policy terms, reference numbers or next steps that are not there.
 3. Include every fact the customer needs from the findings that exist:
    - Order facts: order id, product, status, dates, tracking number when relevant.
@@ -913,13 +913,57 @@ def build_orchestrator_agent(
     Build the Orchestrator Agent that routes requests and manages WorkflowState.
     """
 
-    # TODO: Create a BedrockModel using the ORCHESTRATOR model
-    pass
+    # Haiku at temperature 0: routing must be the same every time for the
+    # same request. The orchestrator never reasons about orders or policy
+    # itself; it only picks the sequence of specialists.
+    model = BedrockModel(
+        model_id=config.ORCHESTRATOR_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.0,
+    )
 
-    # TODO: System prompt for the Orchestrator
-    pass
+    system_prompt = """You are the Orchestrator for NovaMart customer support. You route each customer request to specialist agents and manage the shared session state. You never answer the customer yourself.
 
-    # TODO: Implement route_to_inventory_agent
+Every message starts with "[Session ID: <id>] [Customer ID: <id>]" followed by the customer's request. Extract both ids and pass them unchanged to every tool.
+
+Routing rules - apply them exactly:
+1. Every request: call initialize_session first, before any other tool.
+2. Order status, order history, returns, refunds, exchanges: call route_to_inventory_agent, then route_to_refund_agent. Pass the customer's request text to both. (For a pure status or history question with no return intent, skip route_to_refund_agent.)
+3. Questions about what a policy says - return windows, shipping rates or times, warranty terms, what is or is not covered: call route_to_policy_agent.
+4. Account questions - "what is my tier?", "am I premium?", "what have I ordered?": call route_to_inventory_agent only. Never call route_to_policy_agent for these; it knows policy text, not customer data.
+5. Math or general calculation questions with no order or policy content: call no specialist. Work out the answer yourself, then pass BOTH the customer's question and your worked answer in the original_request argument of route_to_communication_agent, in the form "<customer question> || Orchestrator answer: <your answer with the arithmetic>".
+6. Every request, as the very last tool call: call route_to_communication_agent with the customer's original request. This is mandatory even if you believe you already have a complete answer.
+
+Mixed requests: if one message both asks about a policy and about an order, run the order route (rule 2) and the policy route (rule 3), then rule 6.
+
+Hard constraints:
+- You must never write the customer-facing response yourself. The Communication Agent writes it; your final message after the tools finish should be a one-line note such as "Routing complete; response composed by the Communication Agent."
+- Never skip initialize_session, never skip route_to_communication_agent, never call route_to_refund_agent before route_to_inventory_agent.
+- Do not invent order ids, customer ids or session ids. If the customer did not give an order id, the Inventory Agent will list their orders.
+"""
+
+    def _route(column: str, agent: Agent, worker_prompt: str,
+               session_id: str, extra_updates: Optional[dict] = None) -> str:
+        """
+        Shared routing pattern: read state -> run the worker -> write its
+        result into WorkflowState[column] with optimistic locking. The
+        trace calls make the step visible in the chat UI.
+        """
+        state = _read_workflow_state(session_id)
+        if not state:
+            return (f"ERROR: no WorkflowState for session {session_id}. "
+                    "initialize_session must be called first.")
+        old_version = int(state['version'])
+
+        trace.step_start(column)
+        trace.agent_section(_AGENT_META.get(column, ('', column, '', ''))[1])
+        result = str(agent(worker_prompt)).strip()
+
+        updates = {column: result, **(extra_updates or {})}
+        _update_workflow_state(session_id, updates, expected_version=old_version)
+        trace.step_done(column, old_version)
+        return result
+
     @tool
     def route_to_inventory_agent(session_id: str, customer_id: str, request: str) -> str:
         """
@@ -934,9 +978,13 @@ def build_orchestrator_agent(
         Returns:
             Inventory facts retrieved by the InventoryAgent
         """
-        pass
+        worker_prompt = (
+            f"Customer ID: {customer_id}\n"
+            f"Customer request: {request}\n\n"
+            "Look up the facts this request needs and report them."
+        )
+        return _route('inventory_agent', inventory_agent, worker_prompt, session_id)
 
-    # TODO: Implement route_to_policy_agent
     @tool
     def route_to_policy_agent(session_id: str, request: str) -> str:
         """
@@ -950,9 +998,12 @@ def build_orchestrator_agent(
         Returns:
             Policy information retrieved and synthesized by PolicyAgent
         """
-        pass
+        worker_prompt = (
+            f"Customer policy question: {request}\n\n"
+            "Search all policy knowledge bases and answer from the retrieved passages."
+        )
+        return _route('policy_agent', policy_agent, worker_prompt, session_id)
 
-    # TODO: Implement route_to_refund_agent
     @tool
     def route_to_refund_agent(session_id: str, customer_id: str, request: str) -> str:
         """
@@ -967,9 +1018,20 @@ def build_orchestrator_agent(
         Returns:
             Refund decision from the RefundAgent
         """
-        pass
+        # Inject the inventory context so the decision never depends on the
+        # worker choosing to call get_inventory_context.
+        state = _read_workflow_state(session_id) or {}
+        inventory_context = state.get('inventory_agent') or '[InventoryAgent has not reported yet]'
+        worker_prompt = (
+            f"Session ID: {session_id}\n"
+            f"Customer ID: {customer_id}\n"
+            f"Today's date (UTC): {time.strftime('%Y-%m-%d', time.gmtime())}\n"
+            f"Customer request: {request}\n\n"
+            f"Inventory context from the Inventory Agent:\n{inventory_context}\n\n"
+            "Decide eligibility and, if eligible, initiate the return."
+        )
+        return _route('refund_agent', refund_agent, worker_prompt, session_id)
 
-    # TODO: Implement route_to_communication_agent
     @tool
     def route_to_communication_agent(session_id: str, customer_id: str,
                                      original_request: str) -> str:
@@ -985,9 +1047,30 @@ def build_orchestrator_agent(
         Returns:
             Final customer-facing response drafted by CommunicationAgent
         """
-        pass
+        # Inject the whole WorkflowState so the reply is always grounded in
+        # it, rather than relying on the worker to fetch it.
+        state = _plain(_read_workflow_state(session_id)) or {}
+        findings = {k: state.get(k) for k in ('inventory_agent', 'policy_agent', 'refund_agent')
+                    if state.get(k)}
+        if findings:
+            orchestrator_note = f"Specialists that reported: {', '.join(findings)}."
+        else:
+            orchestrator_note = ("No specialist agents ran. The orchestrator handled this "
+                                 "request directly; answer it from the request text.")
+        worker_prompt = (
+            f"Session ID: {session_id}\n"
+            f"Customer ID: {customer_id}\n"
+            f"Original request: {original_request}\n"
+            f"Orchestrator note: {orchestrator_note}\n\n"
+            f"WorkflowState findings:\n{json.dumps(findings, indent=2, default=str)}\n\n"
+            "Compose the final customer-facing reply."
+        )
+        return _route(
+            'communication_agent', communication_agent, worker_prompt, session_id,
+            extra_updates={'original_request': original_request,
+                           'orchestrator_note': orchestrator_note},
+        )
 
-    # TODO: Implement initialize_session
     @tool
     def initialize_session(session_id: str, customer_id: str) -> str:
         """
@@ -1001,10 +1084,27 @@ def build_orchestrator_agent(
         Returns:
             Confirmation that the session was initialized
         """
-        pass
+        try:
+            _create_workflow_state(session_id, customer_id)
+            return f"Session {session_id} initialized for customer {customer_id} (version 0)."
+        except dynamodb.meta.client.exceptions.ConditionalCheckFailedException:
+            # Multi-turn chat reuses one session_id; resume rather than fail.
+            state = _read_workflow_state(session_id) or {}
+            return (f"Session {session_id} already exists for customer "
+                    f"{state.get('customer_id', customer_id)}; resuming at "
+                    f"version {state.get('version', '?')}.")
 
-    # TODO: Instantiate and return the OrchestratorAgent
-    pass
+    return Agent(
+        model=model,
+        system_prompt=system_prompt,
+        tools=[
+            initialize_session,
+            route_to_inventory_agent,
+            route_to_policy_agent,
+            route_to_refund_agent,
+            route_to_communication_agent,
+        ],
+    )
 
 
 # ═══════════════════════════════════════════════════════
