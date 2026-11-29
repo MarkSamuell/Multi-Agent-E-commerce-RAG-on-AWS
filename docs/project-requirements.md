@@ -239,6 +239,20 @@ with it); IAM for Bedrock, AgentCore, DynamoDB, S3, S3 Vectors, CloudFormation, 
 
 - Deploy step 6 (AgentCore Gateway): optional extension, skipped unless `ORDERS_FUNCTION` /
   `POLICY_FUNCTION` / `CUSTOMERS_FUNCTION` Lambdas exist; no points.
-- Never modify: `config.py`, `tests/test_agent.py`, `infrastructure/*`, `src/agent_utils.py`,
-  `src/agent_observability.py`, `src/agentcore_cli.py`, `src/bedrock_kb_retrieval.py`, `src/demo.py`,
-  `agentcore/`, and the pre-written sections of `agent_orchestrator.py`.
+- Never modify: `config.py`, `tests/test_agent.py`, `infrastructure/*` as shipped (this repo adds its own
+  `knowledge_bases_stack.yaml`), `src/agent_utils.py`, `src/agent_observability.py`, `src/agentcore_cli.py`,
+  `src/bedrock_kb_retrieval.py`, `src/demo.py`, `agentcore/`, and the pre-written sections of
+  `agent_orchestrator.py`.
+
+## 9. Repo hygiene: CLI-written files
+
+`agentcore deploy` writes the AWS account id into `agentcore/agentcore.json` (execution role ARN, env
+vars) and `agentcore/aws-targets.json`, and regenerates `agentcore/cdk/package-lock.json`. Those three
+are committed at the upstream template values and flagged `git update-index --skip-worktree`, so the
+deployed values stay local and never reach GitHub. Consequences:
+
+- `git status` will not show changes to them; `git ls-files -v agentcore | grep '^S'` lists the flag.
+- A fresh clone has the templates only; the first `python src/agent_orchestrator.py deploy` regenerates
+  the local values.
+- To edit the tracked template on purpose: `git update-index --no-skip-worktree <file>`, edit, commit,
+  re-apply the flag.
