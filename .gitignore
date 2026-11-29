@@ -25,3 +25,14 @@ venv/
 # Working context file -- accumulates account ids, ARNs and cost figures.
 # Kept local only; course-notes.md stays scrubbed and is fine to publish.
 .kiro/context.md
+
+# From the starter kit's ignore file (shipped as gitignore.dms)
+*.pyo
+*.pyd
+*.egg-info/
+.eggs/
+.env.*
+!env.example
+.claude/
+payload.json
+response.json
