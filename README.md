@@ -670,6 +670,27 @@ The first deploy bootstraps CDK (`CDKToolkit` stack) - make sure your credential
 
 ---
 
+## Next Improvements
+
+Four extensions, ordered by value per unit of effort. Nothing below is required by the project; each is scoped against the code as it stands, and the detail (implementation sketch, effort, risk, how to verify) is in [`docs/project-requirements.md`](docs/project-requirements.md) Appendix C.
+
+| # | Improvement | Effort | Why it matters |
+|---|---|---|---|
+| 1 | Adversarial guardrail validation | ~20 min | Proves the safety layer blocks as well as allows, and exposes one real gap (below) |
+| 2 | CloudWatch dashboard for agent telemetry | Low | The data is already emitted; only the aggregation is missing |
+| 3 | Persistent conversation history in DynamoDB | Moderate | Closes a genuine gap: two memory mechanisms are configured, neither is read |
+| 4 | Cognito authentication and a web frontend | High | Turns a terminal system into a deployable product |
+
+**1. Adversarial guardrail validation.** The guardrail is attached to all five agents' models, so Bedrock evaluates every request and response. The allowed path is already evidenced by the math scenario above. What remains is the blocked path: price haggling, competitor comparison, legal threats, PII and profanity, each captured as a refusal. One honest gap this surfaces: the content policy carries SEXUAL, VIOLENCE and HATE at HIGH plus INSULTS and MISCONDUCT at MEDIUM, but **no `PROMPT_ATTACK` filter**, so prompt-injection attempts are outside its configured scope. Adding that filter is additive and does not disturb the specified five.
+
+**2. CloudWatch dashboard.** Every tool call already logs `tool call` / `tool done <name> (<duration>)` at INFO, and every request is an X-Ray trace with one span per agent at 100% sampling. Invocation counts and per-agent latency can therefore be built from Logs Insights queries, or from custom metrics emitted alongside the existing trace calls. Guardrail trigger frequency is best taken from Bedrock's own guardrail metrics. The dashboard itself is an `AWS::CloudWatch::Dashboard` resource, which fits the infrastructure-as-code approach already used for the Knowledge Bases.
+
+**3. Persistent conversation history.** `WorkflowState` persists each agent's *findings* per session, but the orchestrator's message history lives in the in-process `Agent.messages` list and does not survive the process. The AgentCore Memory resource is created and `ACTIVE`, but nothing reads from it. Strands 1.68 ships `FileSessionManager` and `S3SessionManager`; there is no DynamoDB implementation, so this means implementing the `SessionRepository` interface (nine methods) over a DynamoDB table and passing it to the orchestrator through `RepositorySessionManager`. The design question it forces is message trimming, since the orchestrator's history accumulates every routing result.
+
+**4. Cognito authentication and a frontend.** The runtime is invoked through `InvokeAgentRuntime`, which is SigV4-signed IAM, and a browser cannot hold IAM credentials. The three viable bridges are a Cognito user pool plus identity pool (browser exchanges a JWT for temporary credentials), an API Gateway and Lambda fronting the runtime with a Cognito authorizer, or an inbound JWT authorizer on the runtime itself. Note that the runtime's `networkMode: PUBLIC` describes its outbound networking, not public ingress: the endpoint is not reachable without credentials today. Since this is the only item that makes the system internet-facing, authentication has to land before anything is fetchable, and no long-lived keys may be embedded in the page.
+
+---
+
 ## License
 
 [License](../../LICENSE.md)
