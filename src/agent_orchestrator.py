@@ -611,12 +611,24 @@ Rules:
 
     @tool
     def retrieve_returns_policy(query: str) -> str:
-        """Retrieve relevant passages from the Returns Policy knowledge base."""
+        """
+        Retrieve relevant passages from the Returns Policy knowledge base.
+
+        Covers return windows, eligible and ineligible items, the refund process.
+
+        Args:
+            query: Natural-language policy question to retrieve context for
+
+        Returns:
+            The retrieved passages formatted as text, each with its relevance
+            score and source document, or a "no documents found" message
+        """
         results = retrieve_from_knowledge_base(config.RETURNS_KB_ID, query)
         _capture('Returns', results)
         return format_kb_results(results)
 
     returns_retriever = Agent(
+        name='ReturnsPolicyRetrieverAgent',
         model=retriever_model,
         system_prompt=_retriever_prompt('Returns'),
         tools=[retrieve_returns_policy],
@@ -624,12 +636,24 @@ Rules:
 
     @tool
     def retrieve_shipping_policy(query: str) -> str:
-        """Retrieve relevant passages from the Shipping Policy knowledge base."""
+        """
+        Retrieve relevant passages from the Shipping Policy knowledge base.
+
+        Covers shipping options, rates, delivery estimates, tracking.
+
+        Args:
+            query: Natural-language policy question to retrieve context for
+
+        Returns:
+            The retrieved passages formatted as text, each with its relevance
+            score and source document, or a "no documents found" message
+        """
         results = retrieve_from_knowledge_base(config.SHIPPING_KB_ID, query)
         _capture('Shipping', results)
         return format_kb_results(results)
 
     shipping_retriever = Agent(
+        name='ShippingPolicyRetrieverAgent',
         model=retriever_model,
         system_prompt=_retriever_prompt('Shipping'),
         tools=[retrieve_shipping_policy],
@@ -637,12 +661,24 @@ Rules:
 
     @tool
     def retrieve_warranty_policy(query: str) -> str:
-        """Retrieve relevant passages from the Warranty Policy knowledge base."""
+        """
+        Retrieve relevant passages from the Warranty Policy knowledge base.
+
+        Covers warranty duration, what is and is not covered, claims.
+
+        Args:
+            query: Natural-language policy question to retrieve context for
+
+        Returns:
+            The retrieved passages formatted as text, each with its relevance
+            score and source document, or a "no documents found" message
+        """
         results = retrieve_from_knowledge_base(config.WARRANTY_KB_ID, query)
         _capture('Warranty', results)
         return format_kb_results(results)
 
     warranty_retriever = Agent(
+        name='WarrantyPolicyRetrieverAgent',
         model=retriever_model,
         system_prompt=_retriever_prompt('Warranty'),
         tools=[retrieve_warranty_policy],
@@ -697,7 +733,7 @@ Rules:
                 return domain, f"[{domain} retriever failed: {exc}]"
 
         results: dict[str, str] = {}
-        with ThreadPoolExecutor(max_workers=len(retrievers)) as executor:
+        with ThreadPoolExecutor(max_workers=3) as executor:   # one worker per retriever
             futures = {
                 executor.submit(_run_retriever, domain, agent, query): domain
                 for domain, agent in retrievers.items()

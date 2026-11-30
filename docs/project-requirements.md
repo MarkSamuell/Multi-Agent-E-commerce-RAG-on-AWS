@@ -256,3 +256,233 @@ deployed values stay local and never reach GitHub. Consequences:
   the local values.
 - To edit the tracked template on purpose: `git update-index --no-skip-worktree <file>`, edit, commit,
   re-apply the flag.
+
+---
+
+# Appendix A: project rubric (as issued)
+
+Reproduced from the course rubric so the submission can be checked against it directly.
+
+## Multi-Agent Graph
+
+**Implement worker agents with correct tools, models, and configurations**
+
+- `build_inventory_agent()` returns a Strands Agent with `check_order_status`, `get_customer_tier` and `list_customer_orders` tools
+- `build_refund_agent()` returns a Strands Agent with `get_inventory_context` and `initiate_refund` tools; Standard return window = 30 days, Premium = 60 days
+- `build_communication_agent()` returns a Strands Agent with `get_full_workflow_context` tool
+- All worker agents use `config.WORKER_MODEL_ID` (Claude Sonnet 4.5)
+- InventoryAgent and RefundAgent use `temperature=0.1`; CommunicationAgent uses `temperature=0.3`
+- Each tool function includes a clear docstring describing its purpose, parameters, and return value
+
+**Implement multi-agent RAG with parallel retrieval using ThreadPoolExecutor**
+
+- `build_policy_agent()` creates three retriever sub-agents: `ReturnsPolicyRetrieverAgent`, `ShippingPolicyRetrieverAgent` and `WarrantyPolicyRetrieverAgent`
+- Each retriever has one tool that calls `retrieve_from_knowledge_base()` with the correct KB ID (`config.RETURNS_KB_ID`, `config.SHIPPING_KB_ID`, `config.WARRANTY_KB_ID`)
+- `search_all_policies` tool invokes all three retrievers in parallel using `ThreadPoolExecutor(max_workers=3)` and `as_completed()`
+- Retriever agents use `temperature=0.0`; the coordinator PolicyAgent uses `temperature=0.2`
+- Results from all three retrievers are collected and returned
+
+**Implement the OrchestratorAgent with routing rules and shared WorkflowState management**
+
+- `build_orchestrator_agent()` returns a Strands Agent using `config.ORCHESTRATOR_MODEL_ID` (Claude Haiku 4.5) with `temperature=0.0`
+- System prompt enforces all six routing rules specified in the project instructions
+- `initialize_session` tool creates a WorkflowState record at session start
+- Each routing tool reads WorkflowState before calling the worker and updates it afterward using `_update_workflow_state()` with the correct `expected_version`
+- `route_to_communication_agent` is always the final tool call for every request
+- The Orchestrator never writes the customer response itself
+- `python tests/test_agent.py task2` passes
+
+## AgentCore Runtime and Guardrails
+
+**Create a Bedrock Guardrail with enterprise safety policies**
+
+- `create_guardrail()` creates a Bedrock Guardrail with content policy (SEXUAL, VIOLENCE, HATE at HIGH strength; INSULTS, MISCONDUCT at MEDIUM strength)
+- PII policy: BLOCK for credit card numbers and SSNs; ANONYMIZE for emails and phone numbers
+- Topic policy: DENY for competitor products, pricing negotiations, and legal threats
+- Word policy: managed profanity list enabled
+- `create_guardrail_version()` is called after creation to produce a versioned (non-DRAFT) guardrail
+- Returns `(guardrail_id, guardrail_version)`
+
+**Deploy the multi-agent system to AgentCore Runtime with guardrail attached**
+
+- `deploy_to_agentcore_runtime()` deploys through the AgentCore CLI using `agentcore_cli.configure_runtime()`, `agentcore_cli.deploy()` and `agentcore_cli.deployed_runtime_arn()`
+- The runtime uses PUBLIC networking, HTTP and the foundation stack's execution role
+- Runtime environment variables include `AWS_REGION`, `PROJECT_NAME`, `RETURNS_KB_ID`, `SHIPPING_KB_ID`, `WARRANTY_KB_ID`, `AGENT_LOG_GROUP`, `GUARDRAIL_ID` and a numbered `GUARDRAIL_VERSION`
+- The supplied `_apply_guardrail()` applies the configured guardrail to each agent's model
+- `.env` contains the deployed `AGENTCORE_RUNTIME_ARN`
+- `python tests/test_agent.py task3` passes after all deployment prerequisites are complete
+
+## Memory and Knowledge Bases
+
+**Configure AgentCore Memory for session-scoped conversational context**
+
+- `configure_memory()` calls `agentcore_control.create_memory()` with a SESSION_SUMMARY memory strategy (`summaryMemoryStrategy`)
+- `eventExpiryDuration=7` (7-day retention)
+- Includes a descriptive name and description for the memory resource
+- Returns the `memoryArn`
+- `python tests/test_agent.py task4` passes
+
+**Create and configure three Bedrock Knowledge Bases for multi-agent RAG**
+
+- Three Knowledge Bases created in the AWS Console: Returns (`policies/returns/`), Shipping (`policies/shipping/`), Warranty (`policies/warranty/`)
+- Each KB uses the `amazon.titan-embed-text-v2:0` embedding model
+- Each KB uses the S3 Vectors backing store created by the stack (VectorStoreBucket) with its matching vector index (`returns-policy-index`, `shipping-policy-index`, `warranty-policy-index`)
+- Each KB's data source has been synced
+- `.env` contains valid, non-empty values for `RETURNS_KB_ID`, `SHIPPING_KB_ID` and `WARRANTY_KB_ID`
+
+**Verify parallel retrieval returns results from all three Knowledge Bases**
+
+- `python tests/test_agent.py task5` passes, including `test_5_parallel_retrieval`
+- A query to `search_all_policies()` returns non-empty results from all three KBs (Returns, Shipping, Warranty)
+
+## Observability
+
+**Configure CloudWatch logging and X-Ray tracing for the deployed agent**
+
+- `configure_observability()` builds a `loggingConfiguration` and passes it to the pre-written `apply_observability_config()` inside `try/except`
+- CloudWatch config points to `config.AGENT_LOG_GROUP` with `logLevel='INFO'` and `enabled=True`
+- X-Ray config with `enabled=True` and `samplingRate=1.0`
+- `python tests/test_agent.py task6` passes
+
+**Demonstrate end-to-end distributed tracing via X-Ray Service Map**
+
+- A screenshot of the AWS X-Ray Service Map is submitted showing a connected trace graph after running `python src/agent_orchestrator.py test`
+- The service map shows `NovaMart-Orchestrator` connected to the worker agent nodes, including the PolicyAgent and KnowledgeBase agents
+
+## Industry Best Practices
+
+**Write clean, modular, and well-documented agent code**
+
+- Tool functions have docstrings that accurately describe their purpose, parameters, and return values
+- Agent builder functions (`build_*_agent()`) are self-contained and each returns exactly one Agent instance
+- Variable and function names are descriptive and follow Python naming conventions (snake_case)
+
+**Apply correct model selection for each agent role**
+
+- OrchestratorAgent uses `config.ORCHESTRATOR_MODEL_ID` (Claude Haiku 4.5) for fast, cost-efficient routing
+- All worker agents use `config.WORKER_MODEL_ID` (Claude Sonnet 4.5) for higher-quality reasoning
+- Model selections are not hardcoded - config constants are used throughout
+
+## Suggestions to make the project stand out
+
+1. Run adversarial inputs against the Guardrail (prompt injection attempts, competitor mentions, legal threats) and document how each is handled, with screenshots of blocked responses.
+2. Add persistent conversation memory with a DynamoDB `agent-sessions` table and the Strands SDK `DynamoDbSessionStorage` in the Orchestrator, complementing AgentCore Memory.
+3. Build a CloudWatch dashboard showing agent invocation count over time, average response latency per agent type, and Guardrail trigger frequency.
+4. Integrate AWS Cognito for customer authentication and a frontend (React or plain HTML/JS) against the AgentCore Runtime endpoint.
+
+---
+
+# Appendix B: self-audit against the rubric
+
+Audited 2026-11-30 against the code in `src/agent_orchestrator.py` and the live AWS state. Line numbers
+are from the commit that added this appendix. Verdicts: **Met** = verified by a test or by reading the
+code/AWS; **Met with deviation** = requirement satisfied, implementation differs from the rubric's
+wording; **Open** = action still required.
+
+## Multi-Agent Graph
+
+| Requirement | Verdict | Evidence |
+| --- | --- | --- |
+| Inventory agent, 3 named tools | Met | test 2.2 (3 tools found); `check_order_status` uses the composite key `customer_id`+`order_id` |
+| Refund agent, 2 tools, 30/60-day windows | Met | windows are in the system prompt and were exercised live: ORD-27176 approved at 13 days against the Premium 60-day window |
+| Communication agent, `get_full_workflow_context` | Met | single tool registered |
+| All workers on `config.WORKER_MODEL_ID` | Met | test 2.7; no model id literals anywhere in the file |
+| Temperatures 0.1 / 0.1 / 0.3 | Met | Inventory 0.1, Refund 0.1, Communication 0.3 |
+| Every tool docstring covers purpose, params, returns | Met | all 15 `@tool` functions carry `Args:` and `Returns:` sections (AST sweep) |
+| Three named retriever sub-agents | Met | each `Agent(name='ReturnsPolicyRetrieverAgent', ...)` and the shipping/warranty equivalents |
+| Each retriever calls `retrieve_from_knowledge_base()` with the right KB id | Met | one tool per domain, each passing its `config.*_KB_ID` |
+| `ThreadPoolExecutor(max_workers=3)` + `as_completed()` | Met | both present in `search_all_policies`; test 2.8 static check passes |
+| Retrievers 0.0, coordinator 0.2 | Met | shared `retriever_model` at 0.0, coordinator at 0.2 |
+| Results from all three collected and returned | Met with deviation | all three are collected, then **merged, deduplicated and ranked** before being returned as one ordered passage list rather than three separate blocks. See "Deliberate additions" below |
+| Orchestrator on Haiku at 0.0 | Met | test 2.7 |
+| Prompt enforces all six routing rules | Met | all six present verbatim in intent, plus a mixed-request rule; every rule observed in the live runs |
+| `initialize_session` creates the record | Met | calls `_ensure_session`, which wraps `_create_workflow_state` |
+| Routing tools read then update with the right `expected_version` | Met | the shared `_route()` helper reads state, captures `old_version`, runs the worker, then calls `_update_workflow_state(..., expected_version=old_version)`. Versions advanced 0→1→2→3 with no conflicts in every run |
+| `route_to_communication_agent` always last | Met with deviation | prompt-enforced, not code-enforced. Observed last in 4 of 4 traced runs. Rules 1 (session) is additionally enforced in code by the `_SessionGuard` hook; rule 6 is not |
+| Orchestrator never writes the response itself | Met | it composes nothing: its final message is the Communication agent's text relayed verbatim, so `test`/`invoke` return the customer reply rather than a routing note |
+| `task2` passes | Met | 40/40 |
+
+## AgentCore Runtime and Guardrails
+
+| Requirement | Verdict | Evidence |
+| --- | --- | --- |
+| Content, PII, topic and word policies as specified | Met | test 3.2 reads the live guardrail back and matches every strength and action |
+| Numbered (non-DRAFT) version | Met | test 3.3; guardrail `wnivobymvtsp` version `1` |
+| Returns `(guardrail_id, guardrail_version)` | Met | both printed by the deploy pipeline and copied into `.env` |
+| CLI deploy path, PUBLIC/HTTP, stack execution role | Met | test 3.4; `configure_runtime(... network_mode='PUBLIC', protocol='HTTP', execution_role_arn=config.AGENTCORE_ROLE_ARN)`, then `deploy()` and `deployed_runtime_arn()`. No direct `create_agent_runtime()` call |
+| All eight runtime environment variables | Met | test 3.4 checks each by name |
+| `_apply_guardrail()` applies it per agent model | Met | pre-written; active because `GUARDRAIL_ID`/`GUARDRAIL_VERSION` are set in `.env` locally and in the runtime environment when deployed |
+| `.env` has `AGENTCORE_RUNTIME_ARN` | Met | `arn:aws:bedrock-agentcore:us-east-1:<account>:runtime/udacity_agentcore_runtime-SxfkXR6kh7` |
+| `task3` passes | Met | 20/20 |
+
+## Memory and Knowledge Bases
+
+| Requirement | Verdict | Evidence |
+| --- | --- | --- |
+| `create_memory()` with `summaryMemoryStrategy` | Met | test 4.1 reports strategy type `SUMMARIZATION` |
+| `eventExpiryDuration=7` | Met | test 4.1 |
+| Descriptive name and description | Met | `config.MEMORY_NAME`, "NovaMart customer support: per-session conversation summaries" |
+| Returns the memory ARN | Met | `udacity_agentcore_memory-0aiizu5SlV` |
+| `task4` passes | Met | 15/15 |
+| Three KBs on the right prefixes | **Met with deviation** | created by **CloudFormation** (`infrastructure/knowledge_bases_stack.yaml`), not the console wizard. Same three KBs, same names (`novamart-*-policy-kb`), same prefixes. Every rubric sub-requirement below is satisfied; only the creation mechanism differs. Rationale in section 4, Task 5 |
+| `amazon.titan-embed-text-v2:0` | Met | test 5.1-5.3 read the embedding ARN back from each KB |
+| Stack's S3 Vectors bucket + matching index per KB | Met | `S3VectorsConfiguration` imports `-VectorBucketArn` and the per-domain index export |
+| Data sources synced | Met | `scripts/sync_knowledge_bases.py`: 2 documents scanned and indexed per KB, all jobs COMPLETE; test 5.1-5.3 confirm a completed ingestion job |
+| `.env` has non-empty KB ids | Met | written in explicitly (`NHODB7URAO`, `YTAILHCNKQ`, `3SE5KLG4OV`). `config.py` prefers the env var and would otherwise fall back to the stack export |
+| `task5` incl. parallel retrieval | Met | 25/25; all three KBs return passages |
+
+## Observability
+
+| Requirement | Verdict | Evidence |
+| --- | --- | --- |
+| `loggingConfiguration` passed to `apply_observability_config()` in `try/except` | Met | exactly that shape; on failure prints `[Note] Observability configuration failed: <e>` and returns so the completed runtime deploy is not undone |
+| CloudWatch: `config.AGENT_LOG_GROUP`, INFO, enabled | Met | test 6.1, and the log group has live streams |
+| X-Ray: enabled, `samplingRate=1.0` | Met | test 6.2; Transaction Search destination CloudWatchLogs, indexing 100% |
+| `task6` passes | Met | 20/20 |
+| Service Map screenshot after `test`, showing Orchestrator → workers incl. Policy and KnowledgeBase | **Open** | `docs/screenshots/xray-trace-deployed-runtime-policy.png` shows `NovaMart-Orchestrator` connected to `PolicyAgent` and all three `KnowledgeBase:*` nodes, which satisfies the second bullet, but it is a single-trace Trace Map from `invoke`. Capture the **aggregated Service map** page after a `test` run so Inventory and Refund appear too |
+
+## Industry Best Practices
+
+| Requirement | Verdict | Evidence |
+| --- | --- | --- |
+| Accurate tool docstrings | Met | 15/15 document purpose, params and returns |
+| Builders self-contained, one Agent each | Met | one `Agent(...)` per builder; `build_policy_agent` constructs four (three sub-agents plus the coordinator), which is what the RAG requirement asks for |
+| Descriptive snake_case names | Met | AST sweep found no non-snake_case function names |
+| Haiku for routing, Sonnet for workers, via config | Met | no `anthropic.*` literals in the file; only `config.ORCHESTRATOR_MODEL_ID` and `config.WORKER_MODEL_ID` |
+
+## Deliberate additions beyond the rubric
+
+Recorded so a reviewer can tell intent from accident.
+
+1. **Content-level dedup and ranking** (`_dedup_passages`). `customer_tiers.txt` is indexed in all three
+   KBs, so a tier question returns the same passage three times. Passages are visited in descending
+   score order and collapsed on exact normalised text or Jaccard similarity >= 0.85, capped at 2 chunks
+   per source document and 6 overall; each survivor records every KB that returned it. Visible in the
+   live answer as `[KB: Returns/Shipping/Warranty - shared tier definitions]`.
+2. **Context injection instead of trusting the prompt.** `route_to_refund_agent` injects the inventory
+   findings plus today's UTC date, and `route_to_communication_agent` injects the whole WorkflowState as
+   JSON. Their read tools remain registered as fallbacks. A model that forgets to call its tool cannot
+   silently decide on missing facts.
+3. **`_SessionGuard` hook** (`BeforeInvocationEvent`) parses the `[Session ID] [Customer ID]` prefix and
+   creates the WorkflowState record before the first model turn, so routing rule 1 holds even if the
+   model skips `initialize_session`.
+4. **`SequentialToolExecutor` on the orchestrator.** Strands runs multiple tool calls from one model turn
+   concurrently by default. An early run had Haiku batch `route_to_refund_agent` and
+   `route_to_communication_agent`, which raced: the optimistic lock caught the conflict, but the reply was
+   composed before the refund decision existed. Sequential execution removes the ordering hazard.
+5. **`_plain()` Decimal conversion.** Strands serialises dict tool results with `json.dumps`, which
+   rejects `decimal.Decimal` and silently falls back to `str(result)`; DynamoDB returns every number as
+   Decimal.
+6. **Task 5 as infrastructure-as-code**, with `scripts/sync_knowledge_bases.py` for the one step
+   CloudFormation cannot perform (starting an ingestion job).
+
+## Remaining actions before submission
+
+1. Capture the aggregated X-Ray **Service map** after `python src/agent_orchestrator.py test`.
+2. Optional, rubric "stand out" item 1: run adversarial inputs against the guardrail (haggling,
+   competitor comparison, legal threat, prompt injection) and screenshot the blocked responses. The
+   allowed half is already evidenced: the math scenario passes, which is what the narrow
+   `pricing_negotiations` definition is written for.
+3. Note the Task 5 deviation in the submission comments so the reviewer reads the CloudFormation stack
+   as a deliberate upgrade rather than a missed instruction.
+4. After submitting: delete the KB stack, then run `python infrastructure/cleanup.py --yes` twice.
