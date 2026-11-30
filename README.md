@@ -48,6 +48,40 @@ The WorkflowState record uses **optimistic locking**: every update carries an `e
 
 ---
 
+## Results
+
+The project's automated suite passes in full: **120/120**.
+
+![Automated test results: Task 2 multi-agent orchestration, Task 3 AgentCore deployment and guardrails, Task 4 memory, Task 5 knowledge bases, all passing](docs/screenshots/test-results-tasks-2-5.png)
+
+![Task 6 observability results and the final score of 120 out of 120 points](docs/screenshots/test-results-task-6-score-120.png)
+
+### End-to-end scenarios
+
+`python src/agent_orchestrator.py test` exercises the three required routes, publishing each request to X-Ray as a single trace.
+
+| Scenario | Route taken | Outcome | Trace |
+|---|---|---|---|
+| Return `ORD-27176` (CUST-001, Premium) | Orchestrator → Inventory → Refund → Communication | Approved: 13 days elapsed against the 60-day Premium window; reference `RET-9F1D93D4`; order status set to `return_initiated` | `1-6b0dbb24-…` |
+| "What is the return policy for premium customers?" (CUST-002) | Orchestrator → Policy → Communication | 60-day window synthesised from retrieved passages, each fact attributed to the knowledge base it came from | `1-6b0dbb48-…` |
+| "How much would 5 items at $29.99 be with a 10% discount?" (CUST-003) | Orchestrator → Communication | $134.96, answered directly with no worker agents | `1-6b0dbb68-…` |
+
+WorkflowState advanced exactly one version per agent in every run (0 → 1 → 2 → 3 for the return scenario), with no optimistic-locking conflicts.
+
+### X-Ray traces
+
+The same policy question sent to the **deployed** runtime with `python src/agent_orchestrator.py invoke`. The root span's origin is `AWS::AgentCore::Runtime`, so this is the packaged code running inside AgentCore rather than on a laptop:
+
+![X-Ray trace of the deployed runtime: NovaMart-Orchestrator calling PolicyAgent and three KnowledgeBase nodes, then CommunicationAgent](docs/screenshots/xray-trace-deployed-runtime-policy.png)
+
+16 spans, 34.9 s, no faults. The three `KnowledgeBase:*` spans (461 ms, 518 ms, 570 ms) sit at the same offset inside `PolicyAgent`, which is the parallel fan-out made visible in telemetry: run sequentially they would have cost roughly 1.5 s of wall clock.
+
+The math scenario for contrast, where the orchestrator answers without routing to any worker:
+
+![X-Ray trace of the math scenario: NovaMart-Orchestrator calling initialize_session and CommunicationAgent only](docs/screenshots/xray-trace-math-scenario.png)
+
+4 spans, 11.9 s: `initialize_session` (299 ms), then `CommunicationAgent`. The guardrail allows this request, which is what the narrowly scoped `pricing_negotiations` topic definition is for — haggling over a price is blocked, arithmetic on a price the customer already stated is not. (`route_to_*` spans are recorded in the `remote` namespace, so CloudWatch lists each one twice: the caller's subsegment plus the inferred downstream service.)
+
 ---
 
 ## Architecture
