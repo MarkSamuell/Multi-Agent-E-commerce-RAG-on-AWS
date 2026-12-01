@@ -571,22 +571,29 @@ def _dedup_passages(passages: list[dict], near: float = 0.85,
     selected = kept[:top_n]
 
     # Coverage guarantee: re-admit the best passage of any domain the ranking
-    # left unrepresented. A domain counts as represented when it appears in a
-    # kept passage's `also_in` (i.e. it returned a copy of text already kept).
-    covered: set = set()
-    for p in selected:
-        covered |= p['also_in']
+    # left unrepresented.
+    #
+    # A domain counts as represented only when a passage *retrieved from it*
+    # survives (`p['domain'] == domain`). Being credited through another
+    # passage's `also_in` is not enough: customer_tiers.txt is indexed in all
+    # three knowledge bases, so the Returns copy winning on score would
+    # otherwise mask the fact that Warranty's own warranty_policy.txt passage
+    # had been cut. Shared text is not a substitute for a domain's own result.
+    covered = {p.get('domain') for p in selected}
     kept_texts = {p['_norm'] for p in selected}
 
     for domain in domains:
         if domain in covered:
             continue
-        best = next((p for p in by_score if p.get('domain') == domain), None)
+        # Best passage from this domain carrying text not already present. If
+        # every one of its passages duplicates something kept, there is nothing
+        # unique to add and `also_in` already credits the domain.
+        best = next((p for p in by_score
+                     if p.get('domain') == domain and _norm(p['text']) not in kept_texts),
+                    None)
         if best is None:
-            continue                     # that knowledge base returned nothing
+            continue                     # KB returned nothing, or nothing unique
         n = _norm(best['text'])
-        if n in kept_texts:
-            continue                     # already present verbatim
         selected.append({**best, '_norm': n, '_words': _words(best['text']),
                          'also_in': {domain}, 'readmitted_for_coverage': True})
         kept_texts.add(n)
@@ -1268,10 +1275,25 @@ def create_guardrail() -> tuple[str, str]:
         if g['name'] == config.GUARDRAIL_NAME:
             guardrail_id = g['id']
             versions = bedrock_client.list_guardrails(guardrailIdentifier=guardrail_id)
-            guardrail_version = 'DRAFT'
-            for v in versions.get('guardrails', []):
-                if v.get('version', 'DRAFT') != 'DRAFT':
-                    guardrail_version = v['version']
+            # Highest published version, not merely the last one listed: the
+            # order of list_guardrails is not guaranteed.
+            numbered = [v['version'] for v in versions.get('guardrails', [])
+                        if str(v.get('version', 'DRAFT')).isdigit()]
+            guardrail_version = max(numbered, key=int) if numbered else 'DRAFT'
+
+            # The runtime must be pinned to an immutable numbered version, never
+            # DRAFT. DRAFT tracks the live guardrail, so editing the guardrail
+            # would change a deployed agent's safety behaviour with no redeploy
+            # and no audit trail. A reused guardrail with nothing published gets
+            # a version published here.
+            if guardrail_version == 'DRAFT':
+                guardrail_version = bedrock_client.create_guardrail_version(
+                    guardrailIdentifier=guardrail_id,
+                    description='Published on reuse by create_guardrail()',
+                )['version']
+                print(f"  Reused guardrail had no published version; "
+                      f"published version {guardrail_version}")
+
             print(f"Guardrail already exists: {guardrail_id} (version: {guardrail_version})")
             return guardrail_id, guardrail_version
 
@@ -1430,6 +1452,19 @@ def deploy_to_agentcore_runtime(
     #    deployed graph behave like the local one. configure_runtime() skips
     #    empty values, so KB IDs that are not yet known are simply absent and
     #    get added when deploy is re-run after Task 5.
+    # Fail closed rather than deploy an unpinned guardrail: DRAFT or a blank
+    # value would leave the runtime's safety behaviour mutable after release.
+    if not guardrail_id:
+        raise RuntimeError(
+            "deploy_to_agentcore_runtime: no guardrail id - create_guardrail() must run first"
+        )
+    if not str(guardrail_version).isdigit():
+        raise RuntimeError(
+            f"deploy_to_agentcore_runtime: GUARDRAIL_VERSION must be a published numbered "
+            f"version, got {guardrail_version!r}. Publish one with "
+            f"bedrock.create_guardrail_version(guardrailIdentifier='{guardrail_id}')."
+        )
+
     runtime_env = {
         'AWS_REGION':        config.AWS_REGION,
         'PROJECT_NAME':      config.PROJECT_NAME,
