@@ -62,25 +62,38 @@ The project's automated suite passes in full: **120/120**.
 
 | Scenario | Route taken | Outcome | Trace |
 |---|---|---|---|
-| Return `ORD-27176` (CUST-001, Premium) | Orchestrator → Inventory → Refund → Communication | Approved: 13 days elapsed against the 60-day Premium window; reference `RET-9F1D93D4`; order status set to `return_initiated` | `1-6b0dbb24-…` |
-| "What is the return policy for premium customers?" (CUST-002) | Orchestrator → Policy → Communication | 60-day window synthesised from retrieved passages, each fact attributed to the knowledge base it came from | `1-6b0dbb48-…` |
-| "How much would 5 items at $29.99 be with a 10% discount?" (CUST-003) | Orchestrator → Communication | $134.96, answered directly with no worker agents | `1-6b0dbb68-…` |
+| Return `ORD-27176` (CUST-001, Premium) | Orchestrator → Inventory → Refund → Communication | Denied as a duplicate: the order is already `return_initiated` under reference `RET-9F1D93D4`, so no second return was issued | `1-6b0ee953-…` |
+| "What is the return policy for premium customers?" (CUST-002) | Orchestrator → Policy → Communication | 60-day window synthesised from retrieved passages, each fact attributed to the knowledge base it came from | `1-6b0ee975-…` |
+| "How much would 5 items at $29.99 be with a 10% discount?" (CUST-003) | Orchestrator → Communication | $134.96, answered directly with no worker agents | `1-6b0ee99a-…` |
+
+The first scenario exercises both halves of the eligibility rule across runs. On the first pass the order was `delivered` 13 days earlier, so the Refund agent approved it against the 60-day Premium window and wrote `RET-9F1D93D4` to DynamoDB. On the run above it read that persisted status back and refused to issue a second return. The deciding facts — tier, order date, today's date and status — are injected into the Refund agent's prompt by `route_to_refund_agent`, so neither decision depended on the model choosing to call a tool.
 
 WorkflowState advanced exactly one version per agent in every run (0 → 1 → 2 → 3 for the return scenario), with no optimistic-locking conflicts.
 
-### X-Ray traces
+### X-Ray service map
 
-The same policy question sent to the **deployed** runtime with `python src/agent_orchestrator.py invoke`. The root span's origin is `AWS::AgentCore::Runtime`, so this is the packaged code running inside AgentCore rather than on a laptop:
+Running `python src/agent_orchestrator.py test` publishes one X-Ray trace per scenario. The aggregated service map over a window containing all three shows the complete call graph in a single view:
 
-![X-Ray trace of the deployed runtime: NovaMart-Orchestrator calling PolicyAgent and three KnowledgeBase nodes, then CommunicationAgent](docs/screenshots/xray-trace-deployed-runtime-policy.png)
+![X-Ray service map: Client to NovaMart-Orchestrator, which fans out to InventoryAgent, RefundAgent, PolicyAgent, CommunicationAgent and three KnowledgeBase nodes](docs/screenshots/xray-service-map-all-nodes.png)
 
-16 spans, 34.9 s, no faults. The three `KnowledgeBase:*` spans (461 ms, 518 ms, 570 ms) sit at the same offset inside `PolicyAgent`, which is the parallel fan-out made visible in telemetry: run sequentially they would have cost roughly 1.5 s of wall clock.
+Eight nodes, every agent in the graph plus one per knowledge base. The accompanying node table gives the exact names, average latency and fault rate:
 
-The math scenario for contrast, where the orchestrator answers without routing to any worker:
+![X-Ray node table listing all eight nodes with average latency and a zero fault rate for each](docs/screenshots/xray-service-map-nodes-table.png)
 
-![X-Ray trace of the math scenario: NovaMart-Orchestrator calling initialize_session and CommunicationAgent only](docs/screenshots/xray-trace-math-scenario.png)
+| Node | Type | Avg latency | Faults |
+|---|---|---|---|
+| `NovaMart-Orchestrator` | root | 27.84 s | 0.00/min |
+| `PolicyAgent` | remote | 18.45 s | 0.00/min |
+| `InventoryAgent` | remote | 8.08 s | 0.00/min |
+| `RefundAgent` | remote | 5.51 s | 0.00/min |
+| `CommunicationAgent` | remote | 5.06 s | 0.00/min |
+| `KnowledgeBase:returns` | remote | 1.13 s | 0.00/min |
+| `KnowledgeBase:warranty` | remote | 1.11 s | 0.00/min |
+| `KnowledgeBase:shipping` | remote | 1.08 s | 0.00/min |
 
-4 spans, 11.9 s: `initialize_session` (299 ms), then `CommunicationAgent`. The guardrail allows this request, which is what the narrowly scoped `pricing_negotiations` topic definition is for — haggling over a price is blocked, arithmetic on a price the customer already stated is not. (`route_to_*` spans are recorded in the `remote` namespace, so CloudWatch lists each one twice: the caller's subsegment plus the inferred downstream service.)
+Two things the graph makes visible. `CommunicationAgent` carries a higher request rate than the other workers because routing rule 6 sends every request through it, while Inventory, Refund and Policy are reached only by the scenarios that need them. And the three `KnowledgeBase` nodes sit at comparable latency inside `PolicyAgent`'s span rather than stacking end to end, which is the `ThreadPoolExecutor` fan-out in `search_all_policies` showing up as telemetry rather than as a claim.
+
+A detail worth knowing when reading an individual trace waterfall: `route_to_*` spans are recorded in the `remote` namespace, so CloudWatch lists each one twice, once as the caller's subsegment and once as the inferred downstream service. Two rows with the same name and duration at the same offset are one call, not two.
 
 ---
 

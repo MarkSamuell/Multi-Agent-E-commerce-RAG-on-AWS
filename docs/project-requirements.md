@@ -717,7 +717,7 @@ correct about the mechanism but not about the detail.
 | 2 | Numbered `GUARDRAIL_VERSION` on the runtime | Confirmed latent defect | Reuse path publishes a version; deploy refuses a non-numeric one |
 | 3 | Populate the runtime ARN in `.env` | Confirmed, but the cause was delivery | `.env` un-ignored and committed |
 | 4 | Provide the environment configuration file | Same root cause as 3 | as above |
-| 5 | Display every required service node | Confirmed | Aggregated Service map captured after a `test` run |
+| 5 | Display every required service node | Confirmed | Aggregated Service map captured 2026-12-01; 8 nodes, 0 faults |
 
 ---
 
@@ -835,10 +835,35 @@ Orchestrator to Inventory to Refund to Communication and approved `ORD-27176` wi
 ever contained PolicyAgent and the three KnowledgeBase nodes, because that one request never touched
 Inventory or Refund.
 
-**Resolution.** Capture the aggregated **Service map** (CloudWatch -> X-Ray traces -> Service map) over a
-window containing a full `test` run. That view merges all three scenarios, so every worker node and all
-three KnowledgeBase nodes appear in one graph. The distinction between a per-trace Trace Map and the
-aggregated Service map is the whole finding.
+**Resolution (captured 2026-12-01).** The aggregated Service map (CloudWatch -> X-Ray traces -> Service
+map) over a window containing a full `test` run, saved as
+`docs/screenshots/xray-service-map-all-nodes.png` with the node table as
+`docs/screenshots/xray-service-map-nodes-table.png`. Eight nodes, zero faults:
+
+| Node | Avg latency |
+| --- | --- |
+| `NovaMart-Orchestrator` | 27.84 s |
+| `PolicyAgent` | 18.45 s |
+| `InventoryAgent` | 8.08 s |
+| `RefundAgent` | 5.51 s |
+| `CommunicationAgent` | 5.06 s |
+| `KnowledgeBase:returns` / `:warranty` / `:shipping` | 1.13 / 1.11 / 1.08 s |
+
+Three things cost time here and are worth recording:
+
+1. **Per-trace Trace Map is not the Service map.** Clicking a trace shows only the nodes that one request
+   touched, so the return scenario's map has Inventory, Refund and Communication but no Policy or
+   KnowledgeBase, and the policy scenario's map has the reverse. No single trace can satisfy the
+   requirement. Only the aggregated view merges them.
+2. **The time window silently clips scenarios.** An earlier attempt at the correct page still omitted
+   Inventory and Refund, because the default *Last 5 minutes* began after scenario 1 had finished -
+   scenario 1 runs first and is the longest (~34 s). Use *Last 15 minutes* or capture within a couple of
+   minutes of the run.
+3. **Node labels hard-truncate at 21 characters, and zoom does not help.**
+   `KnowledgeBase:returns` is exactly 21 and renders in full; `KnowledgeBase:warranty` and
+   `KnowledgeBase:shipping` are 22 and render as `Knowledg...:warranty`. The node table is submitted
+   alongside the map so the full names are legible, which answers the reviewer's readability point
+   better than the graph alone could.
 
 ---
 
@@ -849,6 +874,5 @@ aggregated Service map is the whole finding.
    re-exercised.
 2. `python src/agent_orchestrator.py test` - confirm the policy scenario's answer still attributes facts
    per knowledge base, and that all three scenarios complete.
-3. Aggregated Service map screenshot showing Orchestrator, InventoryAgent, RefundAgent, PolicyAgent,
-   CommunicationAgent and three `KnowledgeBase:*` nodes with readable labels.
+3. Aggregated Service map screenshot - DONE, see finding 5 above (map plus node table).
 4. Confirm `.env` appears in the submitted repository or archive and is not ignored.
