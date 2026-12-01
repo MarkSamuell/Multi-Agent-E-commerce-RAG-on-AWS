@@ -9,8 +9,14 @@ __pycache__/
 venv/
 .venv/
 
-# Secrets. AWS credentials live in ~/.aws-personal/ and must never reach a commit.
-.env
+# Secrets. AWS credentials live in ~/.aws-personal/ and never reach a commit.
+#
+# `.env` itself is a deliberate exception and IS committed: the course rubric
+# requires it as a submission artifact, and in this project it holds only
+# resource identifiers - region, project name, Knowledge Base ids, the runtime
+# ARN, and the guardrail id and version. No keys, tokens or passwords. Every
+# other dotenv variant stays ignored by the `.env.*` rule further down.
+# This is a course-submission concession, not a pattern to copy.
 *.pem
 
 # AgentCore build artifacts (dependencies.zip alone is ~50 MB)

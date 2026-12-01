@@ -702,3 +702,153 @@ Given the suite is already at 120/120 and the Vocareum lab account has a teardow
    "two memory mechanisms, neither read" gap, but it is not a quick win.
 4. **Improvement 4** only after the grade, as its own project. Nothing in the rubric depends on it, and
    it is the only one that carries exposure risk.
+
+---
+
+# Appendix D: reviewer findings and resolutions
+
+First review returned five required changes. Each was verified against the code before being actioned,
+rather than applied on sight. Verdicts below record what was actually wrong, since two of the five were
+correct about the mechanism but not about the detail.
+
+| # | Finding | Verdict | Resolution |
+| --- | --- | --- | --- |
+| 1 | Return every retriever result | Confirmed defect | `search_all_policies` rewritten; `_dedup_passages` given a coverage guarantee |
+| 2 | Numbered `GUARDRAIL_VERSION` on the runtime | Confirmed latent defect | Reuse path publishes a version; deploy refuses a non-numeric one |
+| 3 | Populate the runtime ARN in `.env` | Confirmed, but the cause was delivery | `.env` un-ignored and committed |
+| 4 | Provide the environment configuration file | Same root cause as 3 | as above |
+| 5 | Display every required service node | Confirmed | Aggregated Service map captured after a `test` run |
+
+---
+
+## 1. Return every retriever result
+
+**What the reviewer said.** `search_all_policies` stored each retriever's reply under its own key and
+printed it in the trace, but returned only up to six ranked passages, so the coordinator could receive
+nothing from a given knowledge base.
+
+**Verified.** Correct. Reading the code confirmed that `results[domain]` was passed only to
+`trace.kb_result()` for printing, never returned, and that the return value was built solely from
+`_dedup_passages(merged)` with `per_doc=2` and `top_n=6`. A domain whose passages lost on score could be
+cut entirely.
+
+One part of the finding did not apply: the warning that "completion order does not cause a result to be
+overwritten". `results` was already keyed by domain name, not by completion index, so no overwrite was
+possible. (The positional-key bug the warning describes did occur in this course's Module 8 lab, where
+`doc_id = f"{kb_name}-{i+1}"` made deduplication a no-op. Not the case here.)
+
+**Resolution.** Three changes:
+
+1. `search_all_policies` now returns two labelled sections. Section one, "Retriever replies", contains
+   every sub-agent's own reply verbatim, one block per knowledge base, always all three, with
+   `[no reply from this retriever]` where a retriever produced nothing. Section two, "Merged passages",
+   contains the deduplicated ranking as an aid on top of section one rather than a replacement.
+2. `_dedup_passages` gained a coverage guarantee: after the caps are applied, any domain that returned
+   passages but is unrepresented has its highest-scoring passage re-admitted, flagged
+   `readmitted_for_coverage`. The caps now only limit how many chunks an over-represented *document*
+   contributes; they can no longer discard a unique *source*.
+3. The coordinator's system prompt was updated to describe both sections, and to state that a fact
+   appearing only in a retriever reply is still valid evidence.
+
+**A wrong first attempt, kept here because the reasoning matters.** The coverage rule was initially
+written as "a domain is covered if it appears in any kept passage's `also_in`". That failed the test
+case: `customer_tiers.txt` is indexed in all three knowledge bases, so when the Returns copy won on
+score it carried `also_in = {Returns, Shipping, Warranty}`, which made Warranty look represented while
+its only warranty-specific passage had been cut. Shared text is not a substitute for a domain's own
+result. The rule is now "a domain is covered only when a passage retrieved from it survives".
+
+**Test.** A Returns-dominant worst case (10 raw passages: five high-scoring Returns chunks, the shared
+tier text from all three KBs, and one low-scoring passage each from Shipping and Warranty):
+
+```
+10 raw -> 7 returned
+knowledge bases represented: ['Returns', 'Shipping', 'Warranty']
+  0.95  Returns                    return_policy.txt
+  0.94  Returns                    return_policy.txt
+  0.92  Returns/Shipping/Warranty  customer_tiers.txt      (three copies collapsed to one)
+  0.89  Returns                    exchanges.txt
+  0.88  Returns                    contact.txt
+  0.21  Shipping                   shipping_policy.txt
+  0.20  Warranty                   warranty_policy.txt     <- re-admitted for coverage
+```
+
+Asserted: all three domains represented; both low-scoring unique passages retained; shared tier text
+present exactly once and tagged with all three KBs; the per-document cap of 2 still applied to
+`return_policy.txt`; output ranked by descending score. A separate case with one knowledge base
+returning nothing confirms the absent domain is reported absent rather than invented.
+
+## 2. Numbered GUARDRAIL_VERSION on the runtime
+
+**What the reviewer said.** A newly created guardrail gets a numbered version, but reusing an existing
+guardrail with nothing published returns `DRAFT`, and deployment passes that through to
+`GUARDRAIL_VERSION`, so the runtime is not always pinned to a numbered version.
+
+**Verified.** Correct, and it was latent rather than active: the deployed guardrail `wnivobymvtsp` is
+pinned to version `1` and test 3.3 passes. The defect lives in the reuse branch at the top of
+`create_guardrail()`, which initialises `guardrail_version = 'DRAFT'` and only overwrites it if a
+non-DRAFT version happens to appear in `list_guardrails`. On a re-run against a guardrail with no
+published version, `DRAFT` would reach the runtime environment.
+
+Why it matters beyond the rubric: `DRAFT` tracks the live guardrail. A runtime pinned to `DRAFT` would
+change its safety behaviour the moment anyone edited the guardrail, with no redeploy and no audit trail.
+
+**Resolution.** Two changes:
+
+1. The reuse branch now selects the **highest** numbered version via `max(numbered, key=int)` rather than
+   whichever non-DRAFT entry appears last, because `list_guardrails` ordering is not guaranteed; and if
+   no numbered version exists it publishes one with `create_guardrail_version()` before returning.
+2. `deploy_to_agentcore_runtime()` now fails closed: it raises if the guardrail id is empty, or if
+   `guardrail_version` is not numeric, naming the exact call needed to fix it. An unpinned guardrail can
+   no longer be deployed silently.
+
+## 3 and 4. The environment configuration file
+
+**What the reviewer said.** No `.env` was present in the reviewed attachments, so neither
+`AGENTCORE_RUNTIME_ARN` nor the Knowledge Base ids could be confirmed; and the file must not be excluded
+by `.gitignore`.
+
+**Verified.** The values were all correct and present locally. The cause was delivery: `.gitignore`
+excluded `.env`, following the normal rule that dotenv files never enter version control, so the file
+reached no reviewer.
+
+**Resolution.** `.env` is now committed, and the `.gitignore` entry was removed with a comment recording
+why. The scope of that change was checked: `.env.*` still ignores every other variant
+(`.env.local`, `.env.production`), `!.env.example` keeps the template tracked, and `*.pem` is untouched.
+
+The file contains resource identifiers only - region, project name, three Knowledge Base ids, the runtime
+ARN, the guardrail id and its numbered version - and no keys, tokens or passwords; AWS credentials live
+outside the repository and are unaffected. Its header now says so, so the choice is legible rather than
+looking like an accident. **This is a course-submission concession and not a pattern to reuse:** in a
+real repository the file would stay ignored and the values would come from the CloudFormation exports,
+which `config.py` already reads as its fallback.
+
+Verified after editing: `dotenv_values('.env')` parses eight keys with no empty values.
+
+## 5. Display every required service node
+
+**What the reviewer said.** The submitted graph is missing the `InventoryAgent`, `RefundAgent` and
+`CommunicationAgent` nodes; labels must be readable.
+
+**Verified.** Correct. The routing itself was never at fault - the `test` run's first scenario routes
+Orchestrator to Inventory to Refund to Communication and approved `ORD-27176` with reference
+`RET-9F1D93D4`. The submitted image was a single-trace **Trace Map** from an `invoke` call, which only
+ever contained PolicyAgent and the three KnowledgeBase nodes, because that one request never touched
+Inventory or Refund.
+
+**Resolution.** Capture the aggregated **Service map** (CloudWatch -> X-Ray traces -> Service map) over a
+window containing a full `test` run. That view merges all three scenarios, so every worker node and all
+three KnowledgeBase nodes appear in one graph. The distinction between a per-trace Trace Map and the
+aggregated Service map is the whole finding.
+
+---
+
+## Re-verification checklist after these changes
+
+1. `python tests/test_agent.py all` - expect 120/120. Findings 1 and 2 touched
+   `search_all_policies`, the coordinator prompt and `create_guardrail`, so tasks 2, 3 and 5 are all
+   re-exercised.
+2. `python src/agent_orchestrator.py test` - confirm the policy scenario's answer still attributes facts
+   per knowledge base, and that all three scenarios complete.
+3. Aggregated Service map screenshot showing Orchestrator, InventoryAgent, RefundAgent, PolicyAgent,
+   CommunicationAgent and three `KnowledgeBase:*` nodes with readable labels.
+4. Confirm `.env` appears in the submitted repository or archive and is not ignored.
