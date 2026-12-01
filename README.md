@@ -50,6 +50,19 @@ The WorkflowState record uses **optimistic locking**: every update carries an `e
 
 ## Results
 
+> **All screenshots required for submission are in this section.** Both deliverables are embedded below
+> and stored in [`docs/screenshots/`](docs/screenshots):
+>
+> | Required deliverable | Image |
+> |---|---|
+> | Automated suite passing with a score of 120 | `test-results-tasks-2-5.png` (Tasks 2–5) and `test-results-task-6-score-120.png` (Task 6 and the final score) |
+> | X-Ray service map showing `NovaMart-Orchestrator` connected to the worker agents, including `PolicyAgent` and the `KnowledgeBase` nodes | `xray-service-map-all-nodes.png` (the graph) and `xray-service-map-nodes-table.png` (the node names, latency and fault rate) |
+>
+> The suite output is split across two images because it does not fit one screen. The service map is
+> accompanied by the node table because the map view truncates node labels at 21 characters, so
+> `KnowledgeBase:warranty` and `KnowledgeBase:shipping` render abbreviated in the graph; the table lists
+> all eight node names in full.
+
 The project's automated suite passes in full: **120/120**.
 
 ![Automated test results: Task 2 multi-agent orchestration, Task 3 AgentCore deployment and guardrails, Task 4 memory, Task 5 knowledge bases, all passing](docs/screenshots/test-results-tasks-2-5.png)
